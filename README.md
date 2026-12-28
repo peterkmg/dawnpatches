@@ -40,7 +40,7 @@ Measured on the deterministic `village1` moving route (GOG 1.2.1, RTX 3080 Ti, 8
 ```bash
 cmake --preset mingw-release
 cmake --build --preset mingw-release
-./packaging/build_release.sh 1.0.0
+./packaging/build_release.sh 0.1.0
 ```
 
 ### Native Windows (MSVC 2022+ / CMake 3.25+)

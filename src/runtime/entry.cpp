@@ -78,7 +78,7 @@ void run_initialization() {
 
   const auto& img = ep::target_image();
   ep::log_msg("core",
-              "Dawnwalker Engine Patches 1.0.0 | build=%s (ts=%08x size=%08x) | os=%s%s | cpu=%ucores ram=%llu/%lluMiB avx2=%d fma=%d aes=%d erms=%d | gpu=%s (%s) | ini=%s",
+              "Dawnwalker Engine Patches 0.1.0 | build=%s (ts=%08x size=%08x) | os=%s%s | cpu=%ucores ram=%llu/%lluMiB avx2=%d fma=%d aes=%d erms=%d | gpu=%s (%s) | ini=%s",
               ep::build_name(img.build), img.timestamp, img.size_of_image,
               plat.is_wine ? "Wine " : "Windows", plat.is_wine ? plat.wine_version : "",
               plat.logical_cores,
