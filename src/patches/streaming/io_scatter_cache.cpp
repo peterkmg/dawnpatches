@@ -2,7 +2,7 @@
 // Eliminates redundant FAES::DecryptData + OodleLZ_Decompress + 256 KiB copy on repeated VT tile reads
 // from the same .ucas block, using exact 32-byte EncryptionKey + full AVX2 raw-byte equality on every hit
 // and non-temporal streaming writes on misses.
-// Upgraded with RAM-headroom adaptive cache sizing (128 / 256 / 512 MiB) and configurable CacheSizeMiB.
+// Upgraded with RAM-headroom adaptive cache sizing (128 / 256 / 512 / 1024 / 2048 MiB) and configurable CacheSizeMiB.
 
 #include "engine/vt_streaming.hpp"
 #include "runtime/build_profile.hpp"
@@ -50,7 +50,7 @@ constexpr std::string_view kChkFailPath =
 constexpr std::string_view kPatOodleLen =
     "49 3B FD 74 3C E8 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 21 44 89";
 
-constexpr std::uint32_t kMaxCacheSets = 256u;
+constexpr std::uint32_t kMaxCacheSets = 1024u;
 constexpr std::uint32_t kCacheWays = 4u;
 constexpr std::uint32_t kMaxBlockSize = 256u * 1024u;
 constexpr std::uint32_t kSlotStride = 512u * 1024u;
@@ -501,13 +501,17 @@ std::uint32_t choose_cache_sets() {
   if (target_image().is_mapped_fixture) return 64u;
   int cfg_mib = config_int("IoScatterBlockCache", "CacheSizeMiB", 0);
   if (cfg_mib > 0) {
+    if (cfg_mib >= 2048) return 1024u;
+    if (cfg_mib >= 1024) return 512u;
     if (cfg_mib >= 512) return 256u;
     if (cfg_mib >= 256) return 128u;
     return 64u;
   }
   const auto& p = platform();
-  if (p.total_ram_mib >= 29000 && p.avail_ram_mib >= 4096) return 256u; // 512 MiB
-  if (p.total_ram_mib >= 17000 && p.avail_ram_mib >= 2048) return 128u; // 256 MiB
+  if (p.total_ram_mib >= 48000 && p.avail_ram_mib >= 16384) return 1024u; // 2048 MiB on >=48 GiB systems with >=16 GiB free
+  if (p.total_ram_mib >= 29000 && p.avail_ram_mib >= 8192) return 512u;   // 1024 MiB on 32 GiB systems with >=8 GiB free
+  if (p.total_ram_mib >= 29000 && p.avail_ram_mib >= 4096) return 256u;   // 512 MiB fallback
+  if (p.total_ram_mib >= 17000 && p.avail_ram_mib >= 2048) return 128u;   // 256 MiB
   return 64u; // 128 MiB on <=16 GiB systems
 }
 
