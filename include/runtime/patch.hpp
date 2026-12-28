@@ -45,15 +45,18 @@ bool apply_iat_patch(const char* tag, IatPatch& patch);
 bool restore_iat_patch(const char* tag, IatPatch& patch);
 
 // W^X near-image code cave allocator (allocated within +-1 GiB of target image).
-// Write bytes into writable buffer, then seal to PAGE_EXECUTE_READ.
+// Each allocation starts on a fresh 4 KiB page so sealed RX pages never revert to RW.
 class NearCodeSlab {
 public:
-  // Allocate `size` bytes aligned to 16 inside the near slab, copy `code`, and seal W^X.
   static void* emit(const char* tag, std::uintptr_t near_addr, std::span<const std::uint8_t> code);
-
-  // Reserve writable memory near `near_addr` for custom stub emission; call seal() once written.
   static std::uint8_t* reserve_rw(const char* tag, std::uintptr_t near_addr, std::size_t size, std::size_t align = 16);
   static bool seal_rx(void* ptr, std::size_t size);
+};
+
+// Near-image strictly PAGE_READWRITE data allocator (never executable) for RIP-relative state.
+class NearDataSlab {
+public:
+  static void* alloc_rw(const char* tag, std::uintptr_t near_addr, std::size_t size, std::size_t align = 64);
 };
 
 // Transactional helper for multi-site patches: rolls back all applied writes if any step fails.

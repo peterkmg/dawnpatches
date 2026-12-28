@@ -31,6 +31,7 @@ bool init_target_image(std::uintptr_t base_override, bool mapped_fixture) {
   }
 
   g_image.base = base;
+  g_image.opt_image_base = static_cast<std::uintptr_t>(nt->OptionalHeader.ImageBase);
   g_image.timestamp = nt->FileHeader.TimeDateStamp;
   g_image.size_of_image = nt->OptionalHeader.SizeOfImage;
   g_image.is_mapped_fixture = mapped_fixture;
@@ -49,6 +50,8 @@ bool init_target_image(std::uintptr_t base_override, bool mapped_fixture) {
       g_image.text = {base + sect->VirtualAddress, sect->Misc.VirtualSize};
     } else if (std::memcmp(sect->Name, ".rdata", 7) == 0) {
       g_image.rdata = {base + sect->VirtualAddress, sect->Misc.VirtualSize};
+    } else if (std::memcmp(sect->Name, ".data", 6) == 0) {
+      g_image.data = {base + sect->VirtualAddress, sect->Misc.VirtualSize};
     }
   }
   return g_image.text.base != 0 && g_image.text.size > 0;
@@ -62,6 +65,14 @@ bool in_image(std::uintptr_t addr) {
 
 bool in_text(std::uintptr_t addr) {
   return g_image.text.base != 0 && addr >= g_image.text.base && addr < g_image.text.base + g_image.text.size;
+}
+
+bool in_rdata(std::uintptr_t addr) {
+  return g_image.rdata.base != 0 && addr >= g_image.rdata.base && addr < g_image.rdata.base + g_image.rdata.size;
+}
+
+bool in_data(std::uintptr_t addr) {
+  return g_image.data.base != 0 && addr >= g_image.data.base && addr < g_image.data.base + g_image.data.size;
 }
 
 } // namespace ep

@@ -69,14 +69,18 @@ void write_atomic16(void* aligned16, const std::uint8_t desired[16]) {
 
 // W^X near-image slab state
 constexpr std::size_t kSlabSize = 64 * 1024;
+constexpr std::size_t kPageSize = 4096;
 struct Slab {
   std::uint8_t* base = nullptr;
   std::size_t used = 0;
   std::size_t capacity = 0;
 };
-constexpr std::size_t kMaxSlabs = 16;
+constexpr std::size_t kMaxSlabs = 32;
 Slab g_slabs[kMaxSlabs]{};
 std::size_t g_slab_count = 0;
+
+Slab g_data_slabs[8]{};
+std::size_t g_data_slab_count = 0;
 
 std::uint8_t* alloc_near_region(std::uintptr_t target, std::size_t bytes) {
   SYSTEM_INFO si{};
@@ -326,20 +330,15 @@ std::uint8_t* NearCodeSlab::reserve_rw(const char* tag, std::uintptr_t near_addr
   ensure_cs();
   EnterCriticalSection(&g_patch_cs);
 
-  std::size_t aligned_size = (size + 15) & ~std::size_t(15);
-  // Look for an existing slab within +-1 GiB with free space
+  // Always isolate each cave on its own 4 KiB page boundary so sealed RX pages never revert to RW.
+  std::size_t eff_align = align < kPageSize ? kPageSize : align;
+  std::size_t page_span = (size + kPageSize - 1) & ~(kPageSize - 1);
   for (std::size_t i = 0; i < g_slab_count; ++i) {
     Slab& s = g_slabs[i];
-    std::size_t off = (s.used + (align - 1)) & ~(align - 1);
-    if (off + aligned_size <= s.capacity && fits_rel32(near_addr + 5, reinterpret_cast<std::uintptr_t>(s.base + off))) {
-      DWORD old_prot = 0;
-      if (!VirtualProtect(s.base + off, aligned_size, PAGE_READWRITE, &old_prot)) {
-        LeaveCriticalSection(&g_patch_cs);
-        log_msg(tag, "NearCodeSlab VirtualProtect RW failed (%lu)", GetLastError());
-        return nullptr;
-      }
+    std::size_t off = (s.used + (eff_align - 1)) & ~(eff_align - 1);
+    if (off + page_span <= s.capacity && fits_rel32(near_addr + 5, reinterpret_cast<std::uintptr_t>(s.base + off))) {
       std::uint8_t* ptr = s.base + off;
-      s.used = off + aligned_size;
+      s.used = off + page_span;
       LeaveCriticalSection(&g_patch_cs);
       return ptr;
     }
@@ -351,7 +350,7 @@ std::uint8_t* NearCodeSlab::reserve_rw(const char* tag, std::uintptr_t near_addr
     return nullptr;
   }
 
-  std::size_t cap = aligned_size > kSlabSize ? ((aligned_size + 65535) & ~std::size_t(65535)) : kSlabSize;
+  std::size_t cap = page_span > kSlabSize ? ((page_span + 65535) & ~std::size_t(65535)) : kSlabSize;
   std::uint8_t* base = alloc_near_region(near_addr, cap);
   if (!base) {
     LeaveCriticalSection(&g_patch_cs);
@@ -359,23 +358,23 @@ std::uint8_t* NearCodeSlab::reserve_rw(const char* tag, std::uintptr_t near_addr
     return nullptr;
   }
 
-  // Fill with INT3 so accidental jumps outside emitted stubs trap cleanly
   std::memset(base, 0xcc, cap);
-  g_slabs[g_slab_count++] = {base, aligned_size, cap};
+  g_slabs[g_slab_count++] = {base, page_span, cap};
   LeaveCriticalSection(&g_patch_cs);
   return base;
 }
 
 bool NearCodeSlab::seal_rx(void* ptr, std::size_t size) {
   if (!ptr || size == 0) return false;
+  std::size_t page_span = (size + kPageSize - 1) & ~(kPageSize - 1);
   DWORD old_prot = 0;
-  if (!VirtualProtect(ptr, size, PAGE_EXECUTE_READ, &old_prot)) return false;
-  FlushInstructionCache(GetCurrentProcess(), ptr, size);
+  if (!VirtualProtect(ptr, page_span, PAGE_EXECUTE_READ, &old_prot)) return false;
+  FlushInstructionCache(GetCurrentProcess(), ptr, page_span);
   return true;
 }
 
 void* NearCodeSlab::emit(const char* tag, std::uintptr_t near_addr, std::span<const std::uint8_t> code) {
-  std::uint8_t* dst = reserve_rw(tag, near_addr, code.size(), 16);
+  std::uint8_t* dst = reserve_rw(tag, near_addr, code.size(), kPageSize);
   if (!dst) return nullptr;
   std::memcpy(dst, code.data(), code.size());
   if (!seal_rx(dst, code.size())) {
@@ -383,6 +382,43 @@ void* NearCodeSlab::emit(const char* tag, std::uintptr_t near_addr, std::span<co
     return nullptr;
   }
   return dst;
+}
+
+void* NearDataSlab::alloc_rw(const char* tag, std::uintptr_t near_addr, std::size_t size, std::size_t align) {
+  if (size == 0) return nullptr;
+  ensure_cs();
+  EnterCriticalSection(&g_patch_cs);
+
+  std::size_t eff_align = align < 16 ? 16 : align;
+  for (std::size_t i = 0; i < g_data_slab_count; ++i) {
+    Slab& s = g_data_slabs[i];
+    std::size_t off = (s.used + (eff_align - 1)) & ~(eff_align - 1);
+    if (off + size <= s.capacity && fits_rel32(near_addr + 8, reinterpret_cast<std::uintptr_t>(s.base + off))) {
+      void* ptr = s.base + off;
+      std::memset(ptr, 0, size);
+      s.used = off + size;
+      LeaveCriticalSection(&g_patch_cs);
+      return ptr;
+    }
+  }
+
+  if (g_data_slab_count >= 8) {
+    LeaveCriticalSection(&g_patch_cs);
+    log_msg(tag, "NearDataSlab exhausted");
+    return nullptr;
+  }
+
+  std::size_t cap = size > kSlabSize ? ((size + 65535) & ~std::size_t(65535)) : kSlabSize;
+  std::uint8_t* base = alloc_near_region(near_addr, cap);
+  if (!base) {
+    LeaveCriticalSection(&g_patch_cs);
+    log_msg(tag, "NearDataSlab VirtualAlloc near %p failed", reinterpret_cast<void*>(near_addr));
+    return nullptr;
+  }
+  std::memset(base, 0, cap);
+  g_data_slabs[g_data_slab_count++] = {base, size, cap};
+  LeaveCriticalSection(&g_patch_cs);
+  return base;
 }
 
 bool PatchTransaction::apply(const char* tag, AtomicPatch8& patch) {

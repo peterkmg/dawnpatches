@@ -45,6 +45,14 @@ set(EP_PATCH_SOURCES
   src/patches/gc/mark_single_atomic.cpp
   src/patches/gc/incremental_reachability.cpp
   src/patches/gc/asset_clusters.cpp
+  src/patches/nanite/persistent_cull.cpp
+  src/patches/nanite/pixel_shade.cpp
+  src/patches/nanite/fixed_bin_merge.cpp
+  src/patches/nanite/current_hzb_cull.cpp
+  src/patches/nanite/raster_batch.cpp
+  src/patches/nanite/visible_bins.cpp
+  src/patches/d3d12/dfshadow_single_pass.cpp
+  src/patches/d3d12/pso_first_stamp.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})
