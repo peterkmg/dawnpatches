@@ -27,12 +27,9 @@ constexpr std::string_view kPatBuildShade =
     "E8 ?? ?? ?? ??";
 
 constexpr std::size_t kCacheSize = 1024;
-struct ShaderVerdict {
-  std::atomic<std::uint64_t> key{0};
-  std::atomic<std::int32_t> verdict{0}; // 1 = allowed, 2 = keep quad
-};
-
-ShaderVerdict g_cache[kCacheSize]{};
+// Packed single-word atomic cache entry: high 62 bits = key tag, low 2 bits = verdict (1 = allowed, 2 = keep quad).
+// Single 64-bit atomic load/store guarantees coherent key+verdict publication with zero torn mixes.
+std::atomic<std::uint64_t> g_cache[kCacheSize]{};
 int g_ready = 0;
 AtomicPatch8 g_patch_call{};
 volatile std::int32_t* g_binning_mode = nullptr;
@@ -68,21 +65,19 @@ std::uint8_t check_shader_pixel_mode(ue::FNaniteShadingPipelineView* pipeline) {
   std::uint64_t digest = 0;
   std::memcpy(&digest, code + 4, 8);
   std::uint64_t k = digest ^ (static_cast<std::uint64_t>(dxbc_size) << 32) ^ 0x9e3779b97f4a7c15ULL;
-  if (k == 0) k = 1;
+  std::uint64_t tag = (k << 2);
+  if (tag == 0) tag = 4ULL;
   auto slot = static_cast<std::size_t>((k ^ (k >> 32)) & (kCacheSize - 1));
 
-  std::int32_t verdict = 0;
-  if (g_cache[slot].key.load(std::memory_order_acquire) == k) {
-    verdict = g_cache[slot].verdict.load(std::memory_order_relaxed);
-  }
-  if (verdict == 0) {
+  std::uint64_t entry = g_cache[slot].load(std::memory_order_relaxed);
+  std::int32_t verdict = ((entry & ~3ULL) == tag) ? static_cast<std::int32_t>(entry & 3ULL) : 0;
+  if (verdict != 1 && verdict != 2) {
     std::uint64_t h = 0xcbf29ce484222325ULL;
     for (std::uint32_t i = 0; i < dxbc_size; ++i) {
       h = (h * 0x100000001b3ULL) ^ code[i];
     }
     verdict = is_allowlisted(h) ? 1 : 2;
-    g_cache[slot].verdict.store(verdict, std::memory_order_relaxed);
-    g_cache[slot].key.store(k, std::memory_order_release);
+    g_cache[slot].store(tag | static_cast<std::uint64_t>(verdict), std::memory_order_relaxed);
   }
 
   if (verdict == 1) {

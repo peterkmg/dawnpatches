@@ -45,6 +45,15 @@ void run_initialization() {
   const auto& plat = ep::platform();
   ep::init_log(g_self_module, plat.is_wine);
 
+  // Pin our DLL for process lifetime before installing code redirects or spawning background threads
+  // so external FreeLibrary cannot unmap active trampolines or hook handlers.
+  HMODULE pinned = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                          reinterpret_cast<LPCWSTR>(&run_initialization), &pinned)) {
+    ep::log_msg("core", "failed to pin module (%lu); staying inactive", GetLastError());
+    return;
+  }
+
   // Refuse duplicate ownership if legacy DawnwalkerPerfFix.asi is also loaded
   if (GetModuleHandleA("DawnwalkerPerfFix.asi") != nullptr) {
     ep::log_msg("core", "legacy DawnwalkerPerfFix.asi detected; EnginePatches staying inactive to prevent conflicts");

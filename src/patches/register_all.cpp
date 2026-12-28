@@ -29,6 +29,23 @@ void register_gc_mark_atomic();
   void register_io_scatter_cache();
   void register_io_sync_scatter();
   void register_fast_memcpy_erms();
+  // Wave 4: Cloth + Physics + Lumen + Animation + Scene + Scheduling
+  void register_cloth_worker_writeback();
+  void register_cloth_worker_reftolocal();
+  void register_cloth_point_normals();
+  void register_chaos_sweep_simd();
+  void register_chaos_raycast_simd();
+  void register_lumen_card_margin_cache();
+  void register_lumen_prim_fast();
+  void register_skin_lodbones();
+  void register_skin_keepcap();
+  void register_skin_cscopy();
+  void register_ppvolume_aabb();
+  void register_hism_inverse();
+  void register_material_models();
+  void register_rvt_scan();
+  void register_worker_spin();
+  void register_tick_batch();
 } // namespace ep::patches
 
 namespace ep {
@@ -63,6 +80,23 @@ void register_builtin_patches() {
   register_io_scatter_cache();
   register_io_sync_scatter();
   register_fast_memcpy_erms();
+  // Wave 4: Cloth + Physics + Lumen + Animation + Scene + Scheduling
+  register_cloth_worker_writeback();
+  register_cloth_worker_reftolocal();
+  register_cloth_point_normals();
+  register_chaos_sweep_simd();
+  register_chaos_raycast_simd();
+  register_lumen_card_margin_cache();
+  register_lumen_prim_fast();
+  register_skin_lodbones();
+  register_skin_keepcap();
+  register_skin_cscopy();
+  register_ppvolume_aabb();
+  register_hism_inverse();
+  register_material_models();
+  register_rvt_scan();
+  register_worker_spin();
+  register_tick_batch();
 }
 
 } // namespace ep

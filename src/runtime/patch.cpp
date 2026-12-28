@@ -45,25 +45,24 @@ void untrack_span_locked(std::uintptr_t start, std::size_t len) {
   }
 }
 
-void write_atomic16(void* aligned16, const std::uint8_t desired[16]) {
+bool try_cas16(void* aligned16, const std::uint8_t expected[16], const std::uint8_t desired[16]) {
   std::int64_t new_lo = 0, new_hi = 0;
   std::memcpy(&new_lo, desired, 8);
   std::memcpy(&new_hi, desired + 8, 8);
   alignas(16) std::int64_t cur[2]{};
-  std::memcpy(cur, aligned16, 16);
+  std::memcpy(cur, expected, 16);
 #if defined(_MSC_VER)
-  while (!_InterlockedCompareExchange128(static_cast<volatile std::int64_t*>(aligned16), new_hi, new_lo, cur)) {}
+  return _InterlockedCompareExchange128(static_cast<volatile std::int64_t*>(aligned16), new_hi, new_lo, cur) != 0;
 #else
   unsigned char ok = 0;
-  do {
-    __asm__ __volatile__(
-        "lock cmpxchg16b %1\n\t"
-        "setz %0"
-        : "=q"(ok), "+m"(*static_cast<volatile std::uint8_t (*)[16]>(aligned16)),
-          "+a"(cur[0]), "+d"(cur[1])
-        : "b"(new_lo), "c"(new_hi)
-        : "cc", "memory");
-  } while (!ok);
+  __asm__ __volatile__(
+      "lock cmpxchg16b %1\n\t"
+      "setz %0"
+      : "=q"(ok), "+m"(*static_cast<volatile std::uint8_t (*)[16]>(aligned16)),
+        "+a"(cur[0]), "+d"(cur[1])
+      : "b"(new_lo), "c"(new_hi)
+      : "cc", "memory");
+  return ok != 0;
 #endif
 }
 
@@ -113,33 +112,26 @@ bool prepare_inline8(std::uintptr_t site, std::span<const std::uint8_t> new_byte
   if (off8 + new_bytes.size() <= 8) {
     out.block_addr = b8;
     out.width = 8;
-    out.is_atomic = true;
     std::memcpy(out.orig.data(), reinterpret_cast<const void*>(b8), 8);
     out.patched = out.orig;
     std::memcpy(out.patched.data() + off8, new_bytes.data(), new_bytes.size());
     return true;
   }
 
-  // Fallback 1: single aligned 16-byte atomic cmpxchg16b store (works across 8-byte boundaries!)
+  // Fallback: single aligned 16-byte atomic cmpxchg16b store (works across 8-byte boundaries).
+  // Reject writes straddling a 16-byte boundary rather than using a non-atomic memcpy.
   std::uintptr_t b16 = site & ~15ULL;
   std::size_t off16 = static_cast<std::size_t>(site - b16);
   if (off16 + new_bytes.size() <= 16 && platform().cpu.cmpxchg16b) {
     out.block_addr = b16;
     out.width = 16;
-    out.is_atomic = true;
     std::memcpy(out.orig.data(), reinterpret_cast<const void*>(b16), 16);
     out.patched = out.orig;
     std::memcpy(out.patched.data() + off16, new_bytes.data(), new_bytes.size());
     return true;
   }
 
-  // Fallback 2: startup-safe raw span write when straddling a 16-byte boundary
-  out.block_addr = site;
-  out.width = static_cast<std::uint8_t>(new_bytes.size());
-  out.is_atomic = false;
-  std::memcpy(out.orig.data(), reinterpret_cast<const void*>(site), new_bytes.size());
-  std::memcpy(out.patched.data(), new_bytes.data(), new_bytes.size());
-  return true;
+  return false;
 }
 
 bool prepare_jmp5(std::uintptr_t site, const void* dst, AtomicPatch8& out) {
@@ -166,7 +158,6 @@ bool prepare_call_redirect(std::uintptr_t disp_addr, const void* dst, AtomicPatc
   if (skip > 0 && std::memcmp(reinterpret_cast<const void*>(disp_addr), &rel, skip) == 0) {
     out.block_addr = block;
     out.width = 8;
-    out.is_atomic = true;
     std::memcpy(out.orig.data(), reinterpret_cast<const void*>(block), 8);
     out.patched = out.orig;
     std::memcpy(out.patched.data() + (disp_addr + skip - block),
@@ -207,20 +198,28 @@ bool apply_patch8(const char* tag, AtomicPatch8& patch) {
     return false;
   }
 
-  if (patch.is_atomic && patch.width == 8) {
-    LONG64 desired = 0;
+  bool exchanged = false;
+  if (patch.width == 8) {
+    LONG64 expected = 0, desired = 0;
+    std::memcpy(&expected, patch.orig.data(), 8);
     std::memcpy(&desired, patch.patched.data(), 8);
-    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), desired);
-  } else if (patch.is_atomic && patch.width == 16) {
-    write_atomic16(reinterpret_cast<void*>(patch.block_addr), patch.patched.data());
-  } else {
-    std::memcpy(reinterpret_cast<void*>(patch.block_addr), patch.patched.data(), patch.width);
+    exchanged = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr),
+                                             desired, expected) == expected;
+  } else if (patch.width == 16) {
+    exchanged = try_cas16(reinterpret_cast<void*>(patch.block_addr), patch.orig.data(), patch.patched.data());
   }
 
   DWORD unused = 0;
   if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, old_prot, &unused)) {
     log_msg(tag, "VirtualProtect restore failed at %p (%lu)",
             reinterpret_cast<void*>(patch.block_addr), GetLastError());
+  }
+  if (!exchanged) {
+    untrack_span_locked(patch.block_addr, patch.width);
+    LeaveCriticalSection(&g_patch_cs);
+    log_msg(tag, "atomic CAS mismatch at %p (concurrent foreign modification): skipped",
+            reinterpret_cast<void*>(patch.block_addr));
+    return false;
   }
   FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), patch.width);
   patch.installed = true;
@@ -248,18 +247,28 @@ bool restore_patch8(const char* tag, AtomicPatch8& patch) {
     return false;
   }
 
-  if (patch.is_atomic && patch.width == 8) {
-    LONG64 orig_val = 0;
+  bool exchanged = false;
+  if (patch.width == 8) {
+    LONG64 expected = 0, orig_val = 0;
+    std::memcpy(&expected, patch.patched.data(), 8);
     std::memcpy(&orig_val, patch.orig.data(), 8);
-    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), orig_val);
-  } else if (patch.is_atomic && patch.width == 16) {
-    write_atomic16(reinterpret_cast<void*>(patch.block_addr), patch.orig.data());
-  } else {
-    std::memcpy(reinterpret_cast<void*>(patch.block_addr), patch.orig.data(), patch.width);
+    exchanged = InterlockedCompareExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr),
+                                             orig_val, expected) == expected;
+  } else if (patch.width == 16) {
+    exchanged = try_cas16(reinterpret_cast<void*>(patch.block_addr), patch.patched.data(), patch.orig.data());
   }
 
   DWORD unused = 0;
-  VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, old_prot, &unused);
+  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, old_prot, &unused)) {
+    log_msg(tag, "VirtualProtect restore failed on rollback at %p (%lu)",
+            reinterpret_cast<void*>(patch.block_addr), GetLastError());
+  }
+  if (!exchanged) {
+    LeaveCriticalSection(&g_patch_cs);
+    log_msg(tag, "atomic CAS mismatch on restore at %p (concurrent foreign modification)",
+            reinterpret_cast<void*>(patch.block_addr));
+    return false;
+  }
   FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), patch.width);
   untrack_span_locked(patch.block_addr, patch.width);
   patch.installed = false;
@@ -422,6 +431,7 @@ void* NearDataSlab::alloc_rw(const char* tag, std::uintptr_t near_addr, std::siz
 }
 
 bool PatchTransaction::apply(const char* tag, AtomicPatch8& patch) {
+  if (patch.installed) return true;
   if (count8_ >= kMaxOps) return false;
   if (!apply_patch8(tag, patch)) return false;
   ops8_[count8_++] = &patch;
@@ -429,6 +439,7 @@ bool PatchTransaction::apply(const char* tag, AtomicPatch8& patch) {
 }
 
 bool PatchTransaction::apply_iat(const char* tag, IatPatch& patch) {
+  if (patch.installed) return true;
   if (count_iat_ >= kMaxOps) return false;
   if (!apply_iat_patch(tag, patch)) return false;
   iats_[count_iat_++] = &patch;

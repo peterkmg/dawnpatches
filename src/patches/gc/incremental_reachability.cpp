@@ -74,7 +74,9 @@ bool prepare() {
     return false;
   }
 
-  constexpr std::uint8_t kRep1[2] = {0xEB, 0x4B};
+  // Patch only the opcode byte (75 -> EB) so the write stays within a single aligned 8-byte atomic block
+  // even when the 2-byte `75 4B` instruction straddles a 16-byte boundary (as on Steam 1.2.1).
+  constexpr std::uint8_t kRep1[1] = {0xEB};
   bool ok2 = false;
   if (!cold_variant) {
     constexpr std::uint8_t kNop6[6] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90};

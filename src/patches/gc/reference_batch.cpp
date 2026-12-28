@@ -82,6 +82,9 @@ extern "C" __attribute__((noinline)) int ep_gc_reference_batch(ue::FGCReferenceB
       ++n;
     }
     ctx->validated_count = n;
+    if (n == 1024u) {
+      g_process(ctx);
+    }
   } else {
     while (mask) {
       unsigned i = static_cast<unsigned>(std::countr_zero(mask));
@@ -108,8 +111,8 @@ bool prepare() {
   std::size_t nb = find_all(kPatBatch, batches, 8);
   std::uintptr_t consumers[8]{};
   std::size_t nc = find_all(kPatProcess, consumers, 8);
-  if (nb == 0 || nc == 0) {
-    log_msg("GCReferenceBatch", "DrainUnvalidatedFull (%zu) or ProcessBatch (%zu) not found", nb, nc);
+  if (nb == 0 || nc == 0 || nb > 8 || nc > 8) {
+    log_msg("GCReferenceBatch", "DrainUnvalidatedFull (%zu) or ProcessBatch (%zu) unexpected count", nb, nc);
     return false;
   }
 
@@ -139,17 +142,17 @@ bool prepare() {
   std::uintptr_t epilogue = p + 0x1a6;
   std::uintptr_t resume = site + 7;
 
-  std::uint8_t* cv = NearCodeSlab::reserve_rw("GCReferenceBatch", site, 0x30);
+  std::uint8_t* cv = NearCodeSlab::reserve_rw("GCReferenceBatch", site, 0x40);
   if (!cv) return false;
 
   std::uintptr_t epi_next = reinterpret_cast<std::uintptr_t>(cv) + 0x1a;
-  std::uintptr_t cook_next = reinterpret_cast<std::uintptr_t>(cv) + 0x26;
-  std::uintptr_t res_next = reinterpret_cast<std::uintptr_t>(cv) + 0x2b;
+  std::uintptr_t cook_next = reinterpret_cast<std::uintptr_t>(cv) + 0x2b;
+  std::uintptr_t res_next = reinterpret_cast<std::uintptr_t>(cv) + 0x30;
   if (!fits_rel32(epi_next, epilogue) || !fits_rel32(cook_next, cookie) || !fits_rel32(res_next, resume)) {
     return false;
   }
 
-  std::uint8_t code[0x2b] = {
+  std::uint8_t code[0x30] = {
       0x48, 0x89, 0x4C, 0x24, 0x20,             // mov [rsp+0x20], rcx
       0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, ep_gc_reference_batch
       0xFF, 0xD0,                               // call rax
@@ -157,6 +160,7 @@ bool prepare() {
       0x75, 0x05,                               // jnz fallback
       0xE9, 0, 0, 0, 0,                         // jmp epilogue
       0x48, 0x8B, 0x4C, 0x24, 0x20,             // mov rcx, [rsp+0x20]
+      0x4C, 0x8D, 0x5C, 0x24, 0x68,             // lea r11, [rsp+0x68] (restore frame pointer clobbered by call)
       0x48, 0x8B, 0x05, 0, 0, 0, 0,             // mov rax, [rip+cookie]
       0xE9, 0, 0, 0, 0,                         // jmp resume
   };
@@ -166,8 +170,8 @@ bool prepare() {
   std::int32_t d_res = static_cast<std::int32_t>(static_cast<std::int64_t>(resume) - static_cast<std::int64_t>(res_next));
   std::memcpy(code + 7, &fn, 8);
   std::memcpy(code + 0x16, &d_epi, 4);
-  std::memcpy(code + 0x22, &d_cook, 4);
-  std::memcpy(code + 0x27, &d_res, 4);
+  std::memcpy(code + 0x27, &d_cook, 4);
+  std::memcpy(code + 0x2c, &d_res, 4);
   std::memcpy(cv, code, sizeof(code));
   if (!NearCodeSlab::seal_rx(cv, sizeof(code))) return false;
 

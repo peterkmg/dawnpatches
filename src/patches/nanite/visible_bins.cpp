@@ -130,7 +130,12 @@ std::atomic<std::int32_t> g_nanite_epoch{1};
 AtomicPatch8 g_patch_task{}, g_patch_begin{}, g_patch_vsm{};
 AtomicPatch8 g_patch_apply{}, g_patch_remove{}, g_patch_refresh{};
 int g_ready = 0;
-std::atomic<bool> g_ever_ran{false};
+std::atomic<std::int32_t> g_in_flight{0};
+
+struct InFlightGuard {
+  InFlightGuard() { g_in_flight.fetch_add(1, std::memory_order_acquire); }
+  ~InFlightGuard() { g_in_flight.fetch_sub(1, std::memory_order_release); }
+};
 
 IntersectBoxFn g_fn_intersect_box = nullptr;
 SupportsCustomDepthFn g_fn_supports_cd = nullptr;
@@ -547,7 +552,7 @@ int cmp_i32(const void* a, const void* b) {
 }
 
 void hook_perform_visibility(void* prim_refs, void* query_ptr) {
-  g_ever_ran.store(true, std::memory_order_relaxed);
+  InFlightGuard guard;
   auto* q = static_cast<ue::FNaniteVisibilityQueryView*>(query_ptr);
   if (!prim_refs || !q) return;
 
@@ -699,7 +704,7 @@ void hook_perform_visibility(void* prim_refs, void* query_ptr) {
         std::uint32_t len = off1 - off0;
         if (len == 0) continue;
 
-        std::uint32_t last = g_cache.rb_last_hit[b];
+        std::uint32_t last = __atomic_load_n(&g_cache.rb_last_hit[b], __ATOMIC_RELAXED);
         if (last >= len) last = 0;
         std::uint32_t hit_slot = g_cache.rb_slots[off0 + last];
         if (!tested_out || !(tested_out[hit_slot >> 6] & (1ull << (hit_slot & 63u)))) {
@@ -717,7 +722,7 @@ void hook_perform_visibility(void* prim_refs, void* query_ptr) {
           if (tested_out && (tested_out[slot >> 6] & (1ull << (slot & 63u)))) continue;
           if (test_slot_visible(&g_cache, slot, p2i, p2i_num, bounds_chunks, num_bounds,
                                 views_data, views_num, nullptr, &loc_box)) {
-            g_cache.rb_last_hit[b] = k;
+            __atomic_store_n(&g_cache.rb_last_hit[b], k, __ATOMIC_RELAXED);
             mark_slot_bins(&g_cache, slot, rb_vis, cull_rb, sb_vis, cull_sb);
             break;
           }
@@ -734,7 +739,7 @@ void hook_perform_visibility(void* prim_refs, void* query_ptr) {
         std::uint32_t len = off1 - off0;
         if (len == 0) continue;
 
-        std::uint32_t last = g_cache.sb_last_hit[b];
+        std::uint32_t last = __atomic_load_n(&g_cache.sb_last_hit[b], __ATOMIC_RELAXED);
         if (last >= len) last = 0;
         std::uint32_t hit_slot = g_cache.sb_slots[off0 + last];
         if (!tested_out || !(tested_out[hit_slot >> 6] & (1ull << (hit_slot & 63u)))) {
@@ -752,7 +757,7 @@ void hook_perform_visibility(void* prim_refs, void* query_ptr) {
           if (tested_out && (tested_out[slot >> 6] & (1ull << (slot & 63u)))) continue;
           if (test_slot_visible(&g_cache, slot, p2i, p2i_num, bounds_chunks, num_bounds,
                                 views_data, views_num, nullptr, &loc_box)) {
-            g_cache.sb_last_hit[b] = k;
+            __atomic_store_n(&g_cache.sb_last_hit[b], k, __ATOMIC_RELAXED);
             mark_slot_bins(&g_cache, slot, rb_vis, cull_rb, sb_vis, cull_sb);
             break;
           }
@@ -822,6 +827,7 @@ void hook_perform_visibility(void* prim_refs, void* query_ptr) {
 }
 
 void hook_vsm_post_init(void* self_ptr) {
+  InFlightGuard guard;
   g_fn_orig_vsm(self_ptr);
   if (!g_cfg_vsm_filter.load(std::memory_order_relaxed) || !self_ptr) return;
 
@@ -991,13 +997,19 @@ int set_enabled(bool enable) {
   }
   restore_patch8(kTag, g_patch_vsm);
   restore_patch8(kTag, g_patch_begin);
-  if (g_ever_ran.load(std::memory_order_relaxed)) Sleep(50);
-  restore_patch8(kTag, g_patch_task);
-  restore_patch8(kTag, g_patch_refresh);
-  restore_patch8(kTag, g_patch_remove);
-  restore_patch8(kTag, g_patch_apply);
+  for (int i = 0; i < 50 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
+  if (g_in_flight.load(std::memory_order_acquire) != 0) {
+    // Keep downstream hooks intact while visibility workers are still active; retry next poll.
+    log_msg(kTag, "deferring hook teardown while %d worker(s) remain in flight",
+            g_in_flight.load(std::memory_order_acquire));
+    return -1;
+  }
+  bool ok = restore_patch8(kTag, g_patch_task);
+  ok = restore_patch8(kTag, g_patch_refresh) && ok;
+  ok = restore_patch8(kTag, g_patch_remove) && ok;
+  ok = restore_patch8(kTag, g_patch_apply) && ok;
   g_nanite_epoch.fetch_add(1, std::memory_order_acq_rel);
-  return 0;
+  return ok ? 0 : 1;
 }
 
 void report_stats(FILE* f) {

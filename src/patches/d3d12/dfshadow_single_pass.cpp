@@ -102,7 +102,8 @@ bool prepare() {
   g_state->frame_compact = *g_state->orig_compact;
   g_state->frame_max_obj = *g_state->orig_max_obj;
   g_state->want_single = 0;
-  g_state->want_max_obj = 256;
+  int max_obj = config_int("DFShadowSinglePass", "MaxObjectsPerTile", 256);
+  g_state->want_max_obj = (max_obj >= 128 && max_obj <= 1024) ? max_obj : 256;
 
   std::uintptr_t call_disp = p_call + 11;
   std::uintptr_t orig_target = rel32_target(call_disp);
@@ -192,13 +193,27 @@ int set_enabled(bool enable) {
     return 1;
   }
   g_state->want_single = 0;
-  if (g_state->latch_calls > 0) Sleep(50);
-  restore_patch8(kTag, g_patch_call);
-  restore_patch8(kTag, g_patch_rt);
-  restore_patch8(kTag, g_patch_scat);
-  restore_patch8(kTag, g_patch_cull);
-  restore_patch8(kTag, g_patch_max);
-  return 0;
+  std::uint64_t calls_before = g_state->latch_calls;
+  if (calls_before > 0) {
+    bool latched_stock = false;
+    for (int i = 0; i < 50; ++i) {
+      if (g_state->latch_calls > calls_before && g_state->frame_compact == *g_state->orig_compact) {
+        latched_stock = true;
+        break;
+      }
+      Sleep(1);
+    }
+    if (!latched_stock) {
+      // Wait for RenderThread to observe want_single=0 and latch back to stock before removing redirects.
+      return -1;
+    }
+  }
+  bool ok = restore_patch8(kTag, g_patch_call);
+  ok = restore_patch8(kTag, g_patch_rt) && ok;
+  ok = restore_patch8(kTag, g_patch_scat) && ok;
+  ok = restore_patch8(kTag, g_patch_cull) && ok;
+  ok = restore_patch8(kTag, g_patch_max) && ok;
+  return ok ? 0 : 1;
 }
 
 void report_stats(FILE* f) {

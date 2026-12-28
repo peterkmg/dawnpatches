@@ -96,7 +96,10 @@ bool prepare() {
   for (unsigned i = 0; i < 4; ++i) {
     const auto& s = kSpecs[i];
     std::uintptr_t p = fn_addrs[i];
-    std::uintptr_t site = p + s.off;
+    std::uintptr_t cas_site = p + s.off;
+    bool use_skip_load = s.skip_load || ((cas_site & 15u) + 5u > 16u);
+    std::uintptr_t site = use_skip_load ? (p + s.disp2 - 3u) : cas_site;
+    std::uintptr_t cas_bytes_addr = s.skip_load ? (p + 43u) : cas_site;
 
     std::uint8_t* q = NearCodeSlab::reserve_rw(kTag, site, 64);
     if (!q) return false;
@@ -107,12 +110,11 @@ bool prepare() {
     q[n++] = 6; // jnz slow (unaligned fallback)
     std::memcpy(q + n, s.cmp, 4);
     n += 4;
-    if (s.skip_load) {
+    if (use_skip_load) {
       q[n++] = 0x75;
-      q[n++] = 16; // jne done (skips 7B mov rcx + 4B or + 5B lock cmpxchg)
-      q[n++] = 0x48;
-      q[n++] = 0x8b;
-      q[n++] = 0x0d; // mov rcx, [rip + rel32_GFrameCounter]
+      q[n++] = 16; // jne done (skips 7B mov reg,[GFrameCounter] + 4B or + 5B lock cmpxchg)
+      std::memcpy(q + n, reinterpret_cast<const void*>(p + s.disp2 - 3u), 3);
+      n += 3;
       auto next_ip = reinterpret_cast<std::uintptr_t>(q + n + 4);
       if (!fits_rel32(next_ip, frame_va)) return false;
       auto gr = static_cast<std::int32_t>(static_cast<std::int64_t>(frame_va) - static_cast<std::int64_t>(next_ip));
@@ -122,12 +124,12 @@ bool prepare() {
       q[n++] = 0x83;
       q[n++] = 0xc8;
       q[n++] = 0xff; // or rax, -1
-      std::memcpy(q + n, reinterpret_cast<const void*>(p + 43), 5);
+      std::memcpy(q + n, reinterpret_cast<const void*>(cas_bytes_addr), 5);
       n += 5;
     } else {
       q[n++] = 0x75;
       q[n++] = 5; // jne done (skips 5B lock cmpxchg)
-      std::memcpy(q + n, reinterpret_cast<const void*>(site), 5);
+      std::memcpy(q + n, reinterpret_cast<const void*>(cas_bytes_addr), 5);
       n += 5;
     }
     if (!write_reljmp(q + n, p + s.resume_off)) return false;
@@ -135,7 +137,7 @@ bool prepare() {
     if (!NearCodeSlab::seal_rx(q, n)) return false;
 
     if (!prepare_jmp5(site, q, g_patches[i])) {
-      log_msg(kTag, "site %u jmp5 preparation failed", i);
+      log_msg(kTag, "site %u jmp5 preparation failed at %p", i, reinterpret_cast<void*>(site));
       return false;
     }
   }

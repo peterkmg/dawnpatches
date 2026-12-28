@@ -59,6 +59,22 @@ set(EP_PATCH_SOURCES
   src/patches/streaming/io_scatter_cache.cpp
   src/patches/streaming/io_sync_scatter.cpp
   src/patches/platform/wine/fast_memcpy_erms.cpp
+  src/patches/cloth/worker_writeback.cpp
+  src/patches/cloth/worker_reftolocal.cpp
+  src/patches/cloth/point_normals.cpp
+  src/patches/physics/chaos_sweep_simd.cpp
+  src/patches/physics/chaos_raycast_simd.cpp
+  src/patches/lumen/card_margin_cache.cpp
+  src/patches/lumen/prim_fast.cpp
+  src/patches/animation/skin_lodbones.cpp
+  src/patches/animation/skin_keepcap.cpp
+  src/patches/animation/skin_cscopy.cpp
+  src/patches/scene/ppvolume_aabb.cpp
+  src/patches/scene/hism_inverse.cpp
+  src/patches/scene/material_models.cpp
+  src/patches/scene/rvt_scan.cpp
+  src/patches/scheduling/worker_spin.cpp
+  src/patches/scheduling/tick_batch.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})

@@ -660,25 +660,37 @@ bool prepare() {
     return false;
   }
 
-  // Verify every vtable slot0 points to valid ExecuteAndDestruct code (and exact PSO/unbind prologues).
+  // Verify every vtable slot0 points to the exact expected ExecuteAndDestruct prologue.
   constexpr std::string_view kExecCsPso =
       "4C 8B CA 48 8B 51 10 4C 8B 42 08 4D 85 C0 74 20 48 8B 05 ?? ?? ?? ?? 49 87 40 08 F0 49 FF 40 18";
   constexpr std::string_view kExecGfxPso =
       "48 8B 41 10 4C 8B D1 4C 8B 48 08 4C 8B 58 30 4D 85 C9 74 20 48 8B 05 ?? ?? ?? ?? 49 87 41 08 F0 49 FF 41 18";
   constexpr std::string_view kExecUnbind =
       "48 83 EC 38 4C 8B 4A 40 0F 10 41 18 48 8B 51 10";
+  constexpr std::string_view kExecRoot =
+      "4C 8B 42 40 48 8D 51 10 49 8B 00 4C 8B 48 50 48";
+  constexpr std::string_view kExecBatchedCs =
+      "40 55 48 8D 6C 24 A9 48 81 EC C0 00 00 00 4C 8B";
+  constexpr std::string_view kExecBatchedGfx =
+      "4C 8B DC 48 83 EC 78 4C 8B D1 4D 8D 4B D8 48 8B";
+  constexpr std::string_view kExecDispCs =
+      "4C 8B C9 48 8B 4A 40 48 8B 01 45 8B 41 18 49 8B";
+  constexpr std::string_view kExecDrawPrim =
+      "4C 8B C9 48 8B 4A 38 48 8B 01 45 8B 41 18 49 8B";
+  constexpr std::string_view kExecDispMs =
+      "E9 ?? ?? ?? ?? CC CC CC";
 
   if (!in_data(g_root_sw) || !in_data(g_unbind) || !in_data(g_pso_val) || (g_pso_val & 3u) != 0 ||
       !in_data(g_cm_cw) || !in_data(g_cm_none) || !in_data(g_vf_type) ||
       !check_vtable_slot0(vt_set_cs_pso, kExecCsPso) ||
       !check_vtable_slot0(vt_set_gfx_pso, kExecGfxPso) ||
       !check_vtable_slot0(vt_unbind_cs, kExecUnbind) ||
-      !check_vtable_slot0(vt_root_sw, "") ||
-      !check_vtable_slot0(vt_batched_cs, "") ||
-      !check_vtable_slot0(vt_batched_gfx, "") ||
-      !check_vtable_slot0(vt_disp_cs, "") ||
-      !check_vtable_slot0(vt_draw_prim, "") ||
-      !check_vtable_slot0(vt_disp_ms, "")) {
+      !check_vtable_slot0(vt_root_sw, kExecRoot) ||
+      !check_vtable_slot0(vt_batched_cs, kExecBatchedCs) ||
+      !check_vtable_slot0(vt_batched_gfx, kExecBatchedGfx) ||
+      !check_vtable_slot0(vt_disp_cs, kExecDispCs) ||
+      !check_vtable_slot0(vt_draw_prim, kExecDrawPrim) ||
+      !check_vtable_slot0(vt_disp_ms, kExecDispMs)) {
     log_msg(kTag, "global/vtable storage check failed");
     return false;
   }

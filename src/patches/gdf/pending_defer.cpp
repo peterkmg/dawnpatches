@@ -4,10 +4,11 @@
 #include "runtime/patch.hpp"
 #include "runtime/pattern.hpp"
 #include "runtime/registry.hpp"
+#include <windows.h>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
-#include <vector>
 
 namespace ep::patches {
 
@@ -31,15 +32,40 @@ using IntArray = ue::TArray<std::int32_t>;
 using GrowFn = void (*)(IntArray*, std::int32_t);
 using PsrFn = void (*)(ue::FDistanceFieldSceneDataRaw*, void*, void*, float);
 
-// Exact resident-mip snapshot: eliminates any hash/checksum collision possibility.
-// Each asset entry encodes 0 for invalid, or (resident_mips + 1) clamped to [1..255] for valid.
+// Exact resident-mip snapshot: eliminates any hash/checksum collision possibility without clamping.
+// Each asset entry encodes 0 for invalid, or (resident_mips + 1) in [1..255] for valid [0..254].
+// Exceptional asset counts (> 65536) or out-of-range mip counts fail closed to stock behavior.
+constexpr std::int32_t kMaxTrackedAssets = 65536;
 struct MipSnapshot {
   std::int32_t asset_count = -1;
-  std::vector<std::uint8_t> mips;
+  std::uint8_t* mips = nullptr;
+  std::int32_t cap = 0;
+
+  bool reserve(std::int32_t n) {
+    if (n <= cap) return true;
+    auto* p = static_cast<std::uint8_t*>(std::realloc(mips, static_cast<std::size_t>(n)));
+    if (!p) return false;
+    mips = p;
+    cap = n;
+    return true;
+  }
+
+  void copy_from(const MipSnapshot& o) {
+    if (o.asset_count < 0) {
+      asset_count = -1;
+      return;
+    }
+    if (!reserve(o.asset_count)) {
+      asset_count = -1;
+      return;
+    }
+    asset_count = o.asset_count;
+    if (asset_count > 0) std::memcpy(mips, o.mips, static_cast<std::size_t>(asset_count));
+  }
 
   bool equals(const MipSnapshot& o) const {
-    return asset_count == o.asset_count && mips.size() == o.mips.size() &&
-           (mips.empty() || std::memcmp(mips.data(), o.mips.data(), mips.size()) == 0);
+    return asset_count >= 0 && asset_count == o.asset_count &&
+           (asset_count == 0 || std::memcmp(mips, o.mips, static_cast<std::size_t>(asset_count)) == 0);
   }
 };
 
@@ -52,6 +78,7 @@ struct ListState {
 
 enum class Mode : std::int32_t { Off = 0, On = 1, Flush = 2 };
 
+SRWLOCK g_lifecycle_lock = SRWLOCK_INIT;
 GrowFn g_grow = nullptr;
 PsrFn g_psr = nullptr;
 ue::FDistanceFieldSceneDataRaw* volatile g_sd = nullptr;
@@ -77,25 +104,32 @@ bool g_prepared = false;
 void capture_current_snapshot() {
   if (g_cur_snap_valid) return;
   const auto* s = g_sd;
-  if (!s || !s->assets || s->asset_count < 0 || s->asset_count > 1 << 20) {
+  if (!s || !s->assets || s->asset_count < 0 || s->asset_count > kMaxTrackedAssets) {
     g_cur_snap.asset_count = -1;
-    g_cur_snap.mips.clear();
     g_cur_snap_valid = true;
     return;
   }
   const std::int32_t n = s->asset_count;
+  if (!g_cur_snap.reserve(n)) {
+    g_cur_snap.asset_count = -1;
+    g_cur_snap_valid = true;
+    return;
+  }
   const std::uint32_t* bits = s->valid_bits();
-  g_cur_snap.asset_count = n;
-  g_cur_snap.mips.resize(static_cast<std::size_t>(n));
   for (std::int32_t i = 0; i < n; ++i) {
     if ((bits[i >> 5] >> (i & 31)) & 1u) {
       std::int32_t rm = s->assets[i].resident_mips;
-      std::uint8_t code = (rm < 0) ? 1u : (rm > 253 ? 255u : static_cast<std::uint8_t>(rm + 2));
-      g_cur_snap.mips[static_cast<std::size_t>(i)] = code;
+      if (rm < 0 || rm > 254) {
+        g_cur_snap.asset_count = -1;
+        g_cur_snap_valid = true;
+        return;
+      }
+      g_cur_snap.mips[i] = static_cast<std::uint8_t>(rm + 1);
     } else {
-      g_cur_snap.mips[static_cast<std::size_t>(i)] = 0u;
+      g_cur_snap.mips[i] = 0u;
     }
   }
+  g_cur_snap.asset_count = n;
   g_cur_snap_valid = true;
 }
 
@@ -109,7 +143,6 @@ int slot_of(IntArray* list, bool create) {
       g_states[i].list = list;
       for (int c = 0; c < 6; ++c) {
         g_states[i].last[c].asset_count = -1;
-        g_states[i].last[c].mips.clear();
         g_states[i].deferred[c] = false;
       }
       return static_cast<int>(i);
@@ -150,7 +183,7 @@ extern "C" std::uint32_t* ep_gdf_filter(std::uint32_t* p, IntArray* list) {
       g_states[k].deferred[c] = true;
       g_deferred.fetch_add(1, std::memory_order_relaxed);
     } else {
-      g_states[k].last[c] = g_cur_snap;
+      g_states[k].last[c].copy_from(g_cur_snap);
       g_states[k].deferred[c] = false;
       g_passed.fetch_add(1, std::memory_order_relaxed);
     }
@@ -189,9 +222,8 @@ extern "C" void ep_gdf_inject(std::byte* vs) {
         add_unique(l, c);
         if (flush_all) {
           g_states[k].last[c].asset_count = -1;
-          g_states[k].last[c].mips.clear();
         } else {
-          g_states[k].last[c] = g_cur_snap;
+          g_states[k].last[c].copy_from(g_cur_snap);
         }
         g_states[k].deferred[c] = false;
         g_injected.fetch_add(1, std::memory_order_relaxed);
@@ -201,9 +233,13 @@ extern "C" void ep_gdf_inject(std::byte* vs) {
   }
 
   if (m == Mode::Flush && !any) {
-    restore_patch8("GdfPendingDefer", g_patch_cons);
-    restore_patch8("GdfPendingDefer", g_patch_loop);
-    g_mode.store(static_cast<std::int32_t>(Mode::Off), std::memory_order_release);
+    AcquireSRWLockExclusive(&g_lifecycle_lock);
+    std::int32_t expected = static_cast<std::int32_t>(Mode::Flush);
+    if (g_mode.compare_exchange_strong(expected, static_cast<std::int32_t>(Mode::Off), std::memory_order_acq_rel)) {
+      restore_patch8("GdfPendingDefer", g_patch_cons);
+      restore_patch8("GdfPendingDefer", g_patch_loop);
+    }
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
   }
 }
 
@@ -319,6 +355,7 @@ bool prepare() {
 
 int set_gdf_pending_defer(bool enable) {
   if (!prepare()) return 0;
+  AcquireSRWLockExclusive(&g_lifecycle_lock);
   if (enable) {
     g_mode.store(static_cast<std::int32_t>(Mode::On), std::memory_order_release);
     PatchTransaction tx;
@@ -326,9 +363,11 @@ int set_gdf_pending_defer(bool enable) {
         !tx.apply("GdfPendingDefer", g_patch_loop) ||
         !tx.apply("GdfPendingDefer", g_patch_cons)) {
       g_mode.store(static_cast<std::int32_t>(Mode::Off), std::memory_order_release);
+      ReleaseSRWLockExclusive(&g_lifecycle_lock);
       return 0;
     }
     tx.commit();
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
     return 1;
   }
 
@@ -338,6 +377,7 @@ int set_gdf_pending_defer(bool enable) {
     bool ok1 = restore_patch8("GdfPendingDefer", g_patch_cons);
     bool ok2 = restore_patch8("GdfPendingDefer", g_patch_loop);
     bool ok3 = restore_patch8("GdfPendingDefer", g_patch_call);
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
     return (ok1 && ok2 && ok3) ? 0 : 1;
   }
 
@@ -348,6 +388,7 @@ int set_gdf_pending_defer(bool enable) {
             static_cast<long long>(g_deferred.load(std::memory_order_relaxed)),
             static_cast<long long>(g_injected.load(std::memory_order_relaxed)));
   }
+  ReleaseSRWLockExclusive(&g_lifecycle_lock);
   return 0;
 }
 

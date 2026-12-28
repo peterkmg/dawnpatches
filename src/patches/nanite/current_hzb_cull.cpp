@@ -458,11 +458,17 @@ int set_enabled(bool enable) {
   g_enabled.store(false, std::memory_order_release);
   restore_patch8(kTag, g_patch_bdc);
   for (int i = 0; i < 50 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
-  restore_patch8(kTag, g_patch_rpv);
-  restore_patch8(kTag, g_patch_emit);
-  restore_patch8(kTag, g_patch_cdc);
-  restore_patch8(kTag, g_patch_isocc);
-  return 0;
+  if (g_in_flight.load(std::memory_order_acquire) != 0) {
+    // Keep downstream hooks intact while deferred BeginDeferredCulling work is still in flight.
+    log_msg(kTag, "deferring hook teardown while %d frame(s) remain in flight",
+            g_in_flight.load(std::memory_order_acquire));
+    return -1;
+  }
+  bool ok = restore_patch8(kTag, g_patch_rpv);
+  ok = restore_patch8(kTag, g_patch_emit) && ok;
+  ok = restore_patch8(kTag, g_patch_cdc) && ok;
+  ok = restore_patch8(kTag, g_patch_isocc) && ok;
+  return ok ? 0 : 1;
 }
 
 void report_stats(FILE* f) {

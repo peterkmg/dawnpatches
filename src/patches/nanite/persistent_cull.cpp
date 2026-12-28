@@ -155,6 +155,7 @@ int set_enabled(bool enable) {
     PatchTransaction tx;
     if (!tx.apply(kTag, g_patch_add) || !tx.apply(kTag, g_patch_create)) {
       g_active.store(false, std::memory_order_relaxed);
+      if (g_rhi_groups && g_orig_groups > 0) *g_rhi_groups = g_orig_groups;
       return 0;
     }
     tx.commit();

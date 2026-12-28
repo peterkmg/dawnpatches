@@ -6,13 +6,12 @@
 
 namespace ep {
 
-// Up-to-16-byte atomic (or startup-safe) code/data patch record with checked VirtualProtect and overlap guard.
-// Uses InterlockedExchange64 when fitting inside one aligned 8-byte block, LOCK CMPXCHG16B when fitting
-// inside one aligned 16-byte block, and checked VirtualProtect+memcpy when straddling a 16-byte boundary.
+// Strictly atomic 8-byte (InterlockedCompareExchange64) or 16-byte (LOCK CMPXCHG16B) code patch record
+// with single-shot expected-value CAS, checked VirtualProtect, and overlap tracking.
+// Writes crossing a 16-byte boundary are rejected (never falls back to non-atomic memcpy).
 struct AtomicPatch8 {
-  std::uintptr_t block_addr = 0;  // aligned 8B or 16B base, or exact site if size==0 fallback
-  std::uint8_t width = 0;         // 8, 16, or raw length (<=16)
-  bool is_atomic = true;          // false only when straddling a 16-byte boundary (safe at startup)
+  std::uintptr_t block_addr = 0;  // aligned 8B or 16B base
+  std::uint8_t width = 0;         // 8 or 16
   std::array<std::uint8_t, 16> orig{};
   std::array<std::uint8_t, 16> patched{};
   bool installed = false;
