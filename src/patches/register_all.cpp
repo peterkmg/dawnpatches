@@ -5,6 +5,7 @@ namespace ep::patches {
 void register_alloc_info_key();
 void register_compute_pso_cache();
 void register_scatter_upload_keep_cap();
+void register_d3d12_pool_retention();
 void register_srv_residency_dedup();
 void register_list_timestamps();
 void register_gdf_pending_defer();
@@ -60,6 +61,7 @@ void register_builtin_patches() {
   register_alloc_info_key();
   register_compute_pso_cache();
   register_scatter_upload_keep_cap();
+  register_d3d12_pool_retention();
   register_srv_residency_dedup();
   register_list_timestamps();
   register_gdf_pending_defer();

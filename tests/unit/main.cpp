@@ -78,6 +78,18 @@ void test_patch_transactions() {
   check(ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 22), b5, p16), "prepare_inline8 8B-cross -> 16B");
   check(p16.width == 16 && p16.block_addr == reinterpret_cast<std::uintptr_t>(mem + 16), "p16 aligned to 16B");
 
+  // Single-byte immediate patch (D3D12PoolRetention pattern) + exact rollback
+  std::uint8_t imm_code[8]{0x83, 0xF9, 0x1E, 0x76, 0xCB, 0x4C, 0x8D, 0x34};
+  std::memcpy(mem + 32, imm_code, sizeof(imm_code));
+  ep::AtomicPatch8 p_imm{};
+  std::uint8_t rep_imm[1]{120};
+  check(ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 34), rep_imm, p_imm) && p_imm.width == 8,
+        "prepare_inline8 single-byte imm8");
+  check(ep::apply_patch8("unit-imm", p_imm) && mem[34] == 120 && mem[32] == 0x83 && mem[35] == 0x76,
+        "apply single-byte imm8 preserves neighboring bytes");
+  check(ep::restore_patch8("unit-imm", p_imm) && std::memcmp(mem + 32, imm_code, sizeof(imm_code)) == 0,
+        "restore single-byte imm8 exact rollback");
+
   // Crossing a 16-byte boundary MUST be rejected (zero non-atomic memcpy fallback)
   check(!ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 44), b5, cross16), "reject 16B-crossing write");
 
@@ -119,6 +131,40 @@ void test_patch_transactions() {
     check(mem[0] == 0xeb, "tx2 wrote p1");
   }
   check(mem[0] == 0x90 && !p1.installed, "tx2 auto-rolled back p1");
+
+  // Explicit rollback on 2nd-op and 3rd-op failures (3-site transaction pattern)
+  {
+    ep::AtomicPatch8 s1{}, s2{}, s3{};
+    std::uint8_t v1[1]{0xF0}, v2[1]{0x78}, v3[1]{0x78};
+    std::memset(mem + 48, 0x14, 24);
+    check(ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 48), v1, s1), "prep 3-site s1");
+    check(ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 56), v2, s2), "prep 3-site s2");
+    check(ep::prepare_inline8(reinterpret_cast<std::uintptr_t>(mem + 64), v3, s3), "prep 3-site s3");
+
+    // Case A: 2nd op fails (foreign byte at mem+56) -> explicit rollback must clear s1 before check
+    mem[56] = 0xCC;
+    {
+      ep::PatchTransaction tx;
+      bool ok = tx.apply("test3", s1) && tx.apply("test3", s2) && tx.apply("test3", s3);
+      check(!ok, "3-site tx fails on 2nd op");
+      tx.rollback("test3");
+      check(!s1.installed && !s2.installed && !s3.installed, "3-site 2nd-op fail: all flags cleared before scope exit");
+      check(mem[48] == 0x14 && mem[56] == 0xCC && mem[64] == 0x14, "3-site 2nd-op fail: exact byte rollback");
+    }
+    mem[56] = 0x14;
+
+    // Case B: 3rd op fails (foreign byte at mem+64) -> explicit rollback must clear s1 and s2 before check
+    mem[64] = 0xCC;
+    {
+      ep::PatchTransaction tx;
+      bool ok = tx.apply("test3", s1) && tx.apply("test3", s2) && tx.apply("test3", s3);
+      check(!ok, "3-site tx fails on 3rd op");
+      tx.rollback("test3");
+      check(!s1.installed && !s2.installed && !s3.installed, "3-site 3rd-op fail: all flags cleared before scope exit");
+      check(mem[48] == 0x14 && mem[56] == 0x14 && mem[64] == 0xCC, "3-site 3rd-op fail: exact byte rollback");
+    }
+    mem[64] = 0x14;
+  }
 
   // W^X near slab test
   std::uint8_t stub[4]{0xb8, 0x2a, 0x00, 0x00};
@@ -531,7 +577,7 @@ void test_platform_and_registry() {
   check(ep::is_patch_eligible(wine_only) == plat.is_wine, "WineOnly eligibility matches runtime");
 
   ep::register_builtin_patches();
-  check(ep::patch_count() == 44, "all 44 patches registered");
+  check(ep::patch_count() == 45, "all 45 patches registered");
   std::size_t n_gen = 0, n_opt = 0, n_plat = 0;
   for (std::size_t i = 0; i < ep::patch_count(); ++i) {
     const auto* p = ep::patch_at(i);
@@ -542,7 +588,7 @@ void test_platform_and_registry() {
   }
   std::printf("Registry sections: General=%zu Optional=%zu Platform=%zu (total=%zu)\n",
               n_gen, n_opt, n_plat, ep::patch_count());
-  check(n_gen + n_opt + n_plat == 44, "every patch assigned to General/Optional/Platform");
+  check(n_gen + n_opt + n_plat == 45, "every patch assigned to General/Optional/Platform");
 }
 } // namespace
 

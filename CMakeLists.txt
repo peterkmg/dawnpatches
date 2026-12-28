@@ -41,6 +41,7 @@ set(EP_PATCH_SOURCES
   src/patches/d3d12/alloc_info_key.cpp
   src/patches/d3d12/compute_pso_cache.cpp
   src/patches/d3d12/scatter_upload_keep_cap.cpp
+  src/patches/d3d12/pool_retention.cpp
   src/patches/d3d12/srv_residency_dedup.cpp
   src/patches/d3d12/list_timestamps.cpp
   src/patches/gdf/pending_defer.cpp
