@@ -53,6 +53,9 @@ constexpr ParsedPattern parse_pattern(std::string_view hex) {
 // Unique match in the target executable's .text section, or 0 (logged).
 std::uintptr_t find_unique(const char* tag, std::string_view hex);
 
+// Collect up to `max_out` matches in .text, returning total matches found.
+std::size_t find_all(std::string_view hex, std::uintptr_t* out, std::size_t max_out);
+
 // Unique match in an arbitrary memory range, or 0.
 std::uintptr_t find_unique_in(std::uintptr_t start, std::size_t size, std::string_view hex);
 

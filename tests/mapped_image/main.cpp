@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
   ep::detect_platform();
   ep::init_log(nullptr, ep::platform().is_wine);
   ep::set_verbose_logging(true);
+  ep::set_log_stderr(true);
 
   std::uint8_t* base = nullptr;
   std::uint32_t img_size = 0;

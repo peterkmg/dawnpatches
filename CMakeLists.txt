@@ -34,6 +34,17 @@ set(EP_RUNTIME_SOURCES
 
 set(EP_PATCH_SOURCES
   src/patches/register_all.cpp
+  src/patches/d3d12/alloc_info_key.cpp
+  src/patches/d3d12/compute_pso_cache.cpp
+  src/patches/d3d12/scatter_upload_keep_cap.cpp
+  src/patches/d3d12/srv_residency_dedup.cpp
+  src/patches/d3d12/list_timestamps.cpp
+  src/patches/gdf/pending_defer.cpp
+  src/patches/gc/noop_ctor.cpp
+  src/patches/gc/reference_batch.cpp
+  src/patches/gc/mark_single_atomic.cpp
+  src/patches/gc/incremental_reachability.cpp
+  src/patches/gc/asset_clusters.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})

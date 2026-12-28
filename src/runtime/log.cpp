@@ -7,6 +7,7 @@ namespace {
 CRITICAL_SECTION g_log_cs;
 bool g_log_cs_ready = false;
 bool g_verbose = false;
+bool g_log_stderr = false;
 FILE* g_log_file = nullptr;
 char g_log_path[MAX_PATH]{};
 
@@ -30,11 +31,19 @@ void write_v(const char* tag, const char* fmt, va_list args) {
   if (g_log_file) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
+    va_list copy;
+    va_copy(copy, args);
     std::fprintf(g_log_file, "%02u:%02u:%02u.%03u [%s] ",
                  st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, tag);
-    std::vfprintf(g_log_file, fmt, args);
+    std::vfprintf(g_log_file, fmt, copy);
     std::fputc('\n', g_log_file);
     std::fflush(g_log_file);
+    va_end(copy);
+  }
+  if (g_log_stderr) {
+    std::fprintf(stderr, "  [%s] ", tag);
+    std::vfprintf(stderr, fmt, args);
+    std::fputc('\n', stderr);
   }
   LeaveCriticalSection(&g_log_cs);
 }
@@ -85,6 +94,7 @@ void init_log(HMODULE self_module, bool /*is_wine*/) {
 }
 
 void set_verbose_logging(bool enabled) { g_verbose = enabled; }
+void set_log_stderr(bool enabled) { g_log_stderr = enabled; }
 bool verbose_logging() { return g_verbose; }
 const char* log_path() { return g_log_path; }
 

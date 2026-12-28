@@ -1,6 +1,7 @@
 #include "runtime/patch.hpp"
 #include "runtime/log.hpp"
 #include "runtime/pattern.hpp"
+#include "runtime/platform.hpp"
 #include <windows.h>
 #include <cstring>
 
@@ -8,7 +9,11 @@ namespace ep {
 
 namespace {
 constexpr std::size_t kMaxActiveBlocks = 512;
-std::uintptr_t g_active_blocks[kMaxActiveBlocks]{};
+struct ActiveSpan {
+  std::uintptr_t start = 0;
+  std::uintptr_t end = 0;
+};
+ActiveSpan g_active_spans[kMaxActiveBlocks]{};
 std::size_t g_active_count = 0;
 CRITICAL_SECTION g_patch_cs;
 bool g_patch_cs_ready = false;
@@ -20,22 +25,46 @@ void ensure_cs() {
   }
 }
 
-bool track_block_locked(std::uintptr_t block) {
+bool track_span_locked(std::uintptr_t start, std::size_t len) {
+  std::uintptr_t end = start + len;
   for (std::size_t i = 0; i < g_active_count; ++i) {
-    if (g_active_blocks[i] == block) return false;
+    if (start < g_active_spans[i].end && end > g_active_spans[i].start) return false;
   }
   if (g_active_count >= kMaxActiveBlocks) return false;
-  g_active_blocks[g_active_count++] = block;
+  g_active_spans[g_active_count++] = {start, end};
   return true;
 }
 
-void untrack_block_locked(std::uintptr_t block) {
+void untrack_span_locked(std::uintptr_t start, std::size_t len) {
+  std::uintptr_t end = start + len;
   for (std::size_t i = 0; i < g_active_count; ++i) {
-    if (g_active_blocks[i] == block) {
-      g_active_blocks[i] = g_active_blocks[--g_active_count];
+    if (g_active_spans[i].start == start && g_active_spans[i].end == end) {
+      g_active_spans[i] = g_active_spans[--g_active_count];
       return;
     }
   }
+}
+
+void write_atomic16(void* aligned16, const std::uint8_t desired[16]) {
+  std::int64_t new_lo = 0, new_hi = 0;
+  std::memcpy(&new_lo, desired, 8);
+  std::memcpy(&new_hi, desired + 8, 8);
+  alignas(16) std::int64_t cur[2]{};
+  std::memcpy(cur, aligned16, 16);
+#if defined(_MSC_VER)
+  while (!_InterlockedCompareExchange128(static_cast<volatile std::int64_t*>(aligned16), new_hi, new_lo, cur)) {}
+#else
+  unsigned char ok = 0;
+  do {
+    __asm__ __volatile__(
+        "lock cmpxchg16b %1\n\t"
+        "setz %0"
+        : "=q"(ok), "+m"(*static_cast<volatile std::uint8_t (*)[16]>(aligned16)),
+          "+a"(cur[0]), "+d"(cur[1])
+        : "b"(new_lo), "c"(new_hi)
+        : "cc", "memory");
+  } while (!ok);
+#endif
 }
 
 // W^X near-image slab state
@@ -72,15 +101,40 @@ void reset_patch_registry_for_tests() {
 
 bool prepare_inline8(std::uintptr_t site, std::span<const std::uint8_t> new_bytes, AtomicPatch8& out) {
   out = {};
-  if (!site || new_bytes.empty() || new_bytes.size() > 8) return false;
-  std::uintptr_t block = site & ~7ULL;
-  std::size_t off = static_cast<std::size_t>(site - block);
-  if (off + new_bytes.size() > 8) return false;
+  if (!site || new_bytes.empty() || new_bytes.size() > 16) return false;
 
-  out.block_addr = block;
-  std::memcpy(out.orig.data(), reinterpret_cast<const void*>(block), 8);
-  out.patched = out.orig;
-  std::memcpy(out.patched.data() + off, new_bytes.data(), new_bytes.size());
+  // Prefer single aligned 8-byte atomic store
+  std::uintptr_t b8 = site & ~7ULL;
+  std::size_t off8 = static_cast<std::size_t>(site - b8);
+  if (off8 + new_bytes.size() <= 8) {
+    out.block_addr = b8;
+    out.width = 8;
+    out.is_atomic = true;
+    std::memcpy(out.orig.data(), reinterpret_cast<const void*>(b8), 8);
+    out.patched = out.orig;
+    std::memcpy(out.patched.data() + off8, new_bytes.data(), new_bytes.size());
+    return true;
+  }
+
+  // Fallback 1: single aligned 16-byte atomic cmpxchg16b store (works across 8-byte boundaries!)
+  std::uintptr_t b16 = site & ~15ULL;
+  std::size_t off16 = static_cast<std::size_t>(site - b16);
+  if (off16 + new_bytes.size() <= 16 && platform().cpu.cmpxchg16b) {
+    out.block_addr = b16;
+    out.width = 16;
+    out.is_atomic = true;
+    std::memcpy(out.orig.data(), reinterpret_cast<const void*>(b16), 16);
+    out.patched = out.orig;
+    std::memcpy(out.patched.data() + off16, new_bytes.data(), new_bytes.size());
+    return true;
+  }
+
+  // Fallback 2: startup-safe raw span write when straddling a 16-byte boundary
+  out.block_addr = site;
+  out.width = static_cast<std::uint8_t>(new_bytes.size());
+  out.is_atomic = false;
+  std::memcpy(out.orig.data(), reinterpret_cast<const void*>(site), new_bytes.size());
+  std::memcpy(out.patched.data(), new_bytes.data(), new_bytes.size());
   return true;
 }
 
@@ -102,59 +156,69 @@ bool prepare_call_redirect(std::uintptr_t disp_addr, const void* dst, AtomicPatc
   if (!fits_rel32(disp_addr + 4, dst_addr)) return false;
   std::int32_t rel = static_cast<std::int32_t>(static_cast<std::int64_t>(dst_addr) - static_cast<std::int64_t>(disp_addr + 4));
 
+  // If crossing an 8-byte boundary with identical low bytes, keep 8-byte atomic store
   std::uintptr_t block = (disp_addr + 3) & ~7ULL;
   std::size_t skip = block > disp_addr ? static_cast<std::size_t>(block - disp_addr) : 0;
-  // Unchanged low bytes before the aligned block must already match the new displacement
-  if (skip > 0 && std::memcmp(reinterpret_cast<const void*>(disp_addr), &rel, skip) != 0) {
-    return false;
+  if (skip > 0 && std::memcmp(reinterpret_cast<const void*>(disp_addr), &rel, skip) == 0) {
+    out.block_addr = block;
+    out.width = 8;
+    out.is_atomic = true;
+    std::memcpy(out.orig.data(), reinterpret_cast<const void*>(block), 8);
+    out.patched = out.orig;
+    std::memcpy(out.patched.data() + (disp_addr + skip - block),
+                reinterpret_cast<const std::uint8_t*>(&rel) + skip, 4 - skip);
+    return true;
   }
 
-  out.block_addr = block;
-  std::memcpy(out.orig.data(), reinterpret_cast<const void*>(block), 8);
-  out.patched = out.orig;
-  std::memcpy(out.patched.data() + (disp_addr + skip - block),
-              reinterpret_cast<const std::uint8_t*>(&rel) + skip, 4 - skip);
-  return true;
+  std::uint8_t rel_bytes[4]{};
+  std::memcpy(rel_bytes, &rel, 4);
+  return prepare_inline8(disp_addr, rel_bytes, out);
 }
 
 bool apply_patch8(const char* tag, AtomicPatch8& patch) {
   if (patch.installed) return true;
-  if (!patch.block_addr) return false;
+  if (!patch.block_addr || patch.width == 0) return false;
 
   ensure_cs();
   EnterCriticalSection(&g_patch_cs);
 
-  if (std::memcmp(reinterpret_cast<const void*>(patch.block_addr), patch.orig.data(), 8) != 0) {
+  if (std::memcmp(reinterpret_cast<const void*>(patch.block_addr), patch.orig.data(), patch.width) != 0) {
     LeaveCriticalSection(&g_patch_cs);
     log_msg(tag, "unexpected bytes at %p (possible foreign hook): skipped",
             reinterpret_cast<void*>(patch.block_addr));
     return false;
   }
-  if (!track_block_locked(patch.block_addr)) {
+  if (!track_span_locked(patch.block_addr, patch.width)) {
     LeaveCriticalSection(&g_patch_cs);
-    log_msg(tag, "overlapping patch block at %p: skipped", reinterpret_cast<void*>(patch.block_addr));
+    log_msg(tag, "overlapping patch span at %p: skipped", reinterpret_cast<void*>(patch.block_addr));
     return false;
   }
 
   DWORD old_prot = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), 8, PAGE_EXECUTE_READWRITE, &old_prot)) {
-    untrack_block_locked(patch.block_addr);
+  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, PAGE_EXECUTE_READWRITE, &old_prot)) {
+    untrack_span_locked(patch.block_addr, patch.width);
     LeaveCriticalSection(&g_patch_cs);
     log_msg(tag, "VirtualProtect RWX failed at %p (%lu)",
             reinterpret_cast<void*>(patch.block_addr), GetLastError());
     return false;
   }
 
-  LONG64 desired = 0;
-  std::memcpy(&desired, patch.patched.data(), 8);
-  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), desired);
+  if (patch.is_atomic && patch.width == 8) {
+    LONG64 desired = 0;
+    std::memcpy(&desired, patch.patched.data(), 8);
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), desired);
+  } else if (patch.is_atomic && patch.width == 16) {
+    write_atomic16(reinterpret_cast<void*>(patch.block_addr), patch.patched.data());
+  } else {
+    std::memcpy(reinterpret_cast<void*>(patch.block_addr), patch.patched.data(), patch.width);
+  }
 
   DWORD unused = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), 8, old_prot, &unused)) {
+  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, old_prot, &unused)) {
     log_msg(tag, "VirtualProtect restore failed at %p (%lu)",
             reinterpret_cast<void*>(patch.block_addr), GetLastError());
   }
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), 8);
+  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), patch.width);
   patch.installed = true;
 
   LeaveCriticalSection(&g_patch_cs);
@@ -166,28 +230,34 @@ bool restore_patch8(const char* tag, AtomicPatch8& patch) {
   ensure_cs();
   EnterCriticalSection(&g_patch_cs);
 
-  if (std::memcmp(reinterpret_cast<const void*>(patch.block_addr), patch.patched.data(), 8) != 0) {
+  if (std::memcmp(reinterpret_cast<const void*>(patch.block_addr), patch.patched.data(), patch.width) != 0) {
     LeaveCriticalSection(&g_patch_cs);
     log_msg(tag, "cannot restore %p: bytes changed externally", reinterpret_cast<void*>(patch.block_addr));
     return false;
   }
 
   DWORD old_prot = 0;
-  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), 8, PAGE_EXECUTE_READWRITE, &old_prot)) {
+  if (!VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, PAGE_EXECUTE_READWRITE, &old_prot)) {
     LeaveCriticalSection(&g_patch_cs);
     log_msg(tag, "VirtualProtect RWX failed on restore at %p (%lu)",
             reinterpret_cast<void*>(patch.block_addr), GetLastError());
     return false;
   }
 
-  LONG64 orig_val = 0;
-  std::memcpy(&orig_val, patch.orig.data(), 8);
-  InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), orig_val);
+  if (patch.is_atomic && patch.width == 8) {
+    LONG64 orig_val = 0;
+    std::memcpy(&orig_val, patch.orig.data(), 8);
+    InterlockedExchange64(reinterpret_cast<volatile LONG64*>(patch.block_addr), orig_val);
+  } else if (patch.is_atomic && patch.width == 16) {
+    write_atomic16(reinterpret_cast<void*>(patch.block_addr), patch.orig.data());
+  } else {
+    std::memcpy(reinterpret_cast<void*>(patch.block_addr), patch.orig.data(), patch.width);
+  }
 
   DWORD unused = 0;
-  VirtualProtect(reinterpret_cast<void*>(patch.block_addr), 8, old_prot, &unused);
-  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), 8);
-  untrack_block_locked(patch.block_addr);
+  VirtualProtect(reinterpret_cast<void*>(patch.block_addr), patch.width, old_prot, &unused);
+  FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(patch.block_addr), patch.width);
+  untrack_span_locked(patch.block_addr, patch.width);
   patch.installed = false;
 
   LeaveCriticalSection(&g_patch_cs);
