@@ -63,6 +63,7 @@ set(EP_PATCH_SOURCES
   src/patches/vt/refault_guard.cpp
   src/patches/streaming/io_scatter_cache.cpp
   src/patches/streaming/io_sync_scatter.cpp
+  src/patches/streaming/ak_switch_preload.cpp
   src/patches/platform/wine/fast_memcpy_erms.cpp
   src/patches/cloth/worker_writeback.cpp
   src/patches/cloth/worker_reftolocal.cpp

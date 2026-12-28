@@ -29,6 +29,7 @@ void register_gc_mark_atomic();
   void register_vt_refault_guard();
   void register_io_scatter_cache();
   void register_io_sync_scatter();
+  void register_ak_switch_preload();
   void register_fast_memcpy_erms();
   // Wave 4: Cloth + Physics + Lumen + Animation + Scene + Scheduling
   void register_cloth_worker_writeback();
@@ -85,6 +86,7 @@ void register_builtin_patches() {
   register_vt_refault_guard();
   register_io_scatter_cache();
   register_io_sync_scatter();
+  register_ak_switch_preload();
   register_fast_memcpy_erms();
   // Wave 4: Cloth + Physics + Lumen + Animation + Scene + Scheduling
   register_cloth_worker_writeback();

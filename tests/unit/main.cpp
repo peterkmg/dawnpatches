@@ -577,7 +577,7 @@ void test_platform_and_registry() {
   check(ep::is_patch_eligible(wine_only) == plat.is_wine, "WineOnly eligibility matches runtime");
 
   ep::register_builtin_patches();
-  check(ep::patch_count() == 45, "all 45 patches registered");
+  check(ep::patch_count() == 46, "all 46 patches registered");
   std::size_t n_gen = 0, n_opt = 0, n_plat = 0;
   for (std::size_t i = 0; i < ep::patch_count(); ++i) {
     const auto* p = ep::patch_at(i);
@@ -588,7 +588,7 @@ void test_platform_and_registry() {
   }
   std::printf("Registry sections: General=%zu Optional=%zu Platform=%zu (total=%zu)\n",
               n_gen, n_opt, n_plat, ep::patch_count());
-  check(n_gen + n_opt + n_plat == 45, "every patch assigned to General/Optional/Platform");
+  check(n_gen + n_opt + n_plat == 46, "every patch assigned to General/Optional/Platform");
 }
 } // namespace
 
