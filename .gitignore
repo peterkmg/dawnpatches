@@ -1,0 +1,7 @@
+build/
+dist/
+*.log
+*.state
+*.heartbeat
+*.tmp
+.DS_Store

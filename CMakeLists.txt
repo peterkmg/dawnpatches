@@ -1,0 +1,75 @@
+cmake_minimum_required(VERSION 3.25)
+project(DawnwalkerEnginePatches VERSION 1.0.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+option(EP_BUILD_TESTS "Build offline verification and differential test executables" ON)
+
+if(MSVC)
+  add_compile_options(/W4 /O2 /GR- /EHs-c- /MT /utf-8)
+  add_compile_definitions(_HAS_EXCEPTIONS=0 NOMINMAX WIN32_LEAN_AND_MEAN)
+else()
+  # Restricted zero-overhead C++23 for Windows x64 ASI
+  add_compile_options(
+    -O2 -Wall -Wextra -Wno-missing-field-initializers
+    -fno-exceptions -fno-rtti
+    -ffunction-sections -fdata-sections
+    -msse2 -mno-avx
+  )
+  add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+
+set(EP_RUNTIME_SOURCES
+  src/runtime/log.cpp
+  src/runtime/platform.cpp
+  src/runtime/build_profile.cpp
+  src/runtime/pattern.cpp
+  src/runtime/patch.cpp
+  src/runtime/config.cpp
+  src/runtime/registry.cpp
+  src/runtime/diagnostics.cpp
+)
+
+set(EP_PATCH_SOURCES
+  src/patches/register_all.cpp
+)
+
+add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})
+target_include_directories(ep_core PUBLIC include)
+
+add_library(EnginePatches SHARED src/runtime/entry.cpp)
+target_link_libraries(EnginePatches PRIVATE ep_core kernel32 user32)
+set_target_properties(EnginePatches PROPERTIES
+  PREFIX ""
+  SUFFIX ".asi"
+  OUTPUT_NAME "EnginePatches"
+)
+
+if(MINGW)
+  target_link_options(EnginePatches PRIVATE
+    -static-libgcc -static-libstdc++
+    -Wl,--gc-sections
+    -Wl,--enable-stdcall-fixup
+    -Wl,--exclude-all-symbols
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/EnginePatches.def
+  )
+elseif(MSVC)
+  target_sources(EnginePatches PRIVATE src/runtime/EnginePatches.def)
+endif()
+
+if(EP_BUILD_TESTS)
+  add_executable(mapped_image_test tests/mapped_image/main.cpp)
+  target_link_libraries(mapped_image_test PRIVATE ep_core kernel32 user32)
+  target_compile_definitions(mapped_image_test PRIVATE EP_MAPPED_IMAGE_TEST=1)
+  if(MINGW)
+    target_link_options(mapped_image_test PRIVATE -static-libgcc -static-libstdc++ -Wl,--gc-sections)
+  endif()
+
+  add_executable(unit_tests tests/unit/main.cpp)
+  target_link_libraries(unit_tests PRIVATE ep_core kernel32 user32)
+  if(MINGW)
+    target_link_options(unit_tests PRIVATE -static-libgcc -static-libstdc++ -Wl,--gc-sections)
+  endif()
+endif()
