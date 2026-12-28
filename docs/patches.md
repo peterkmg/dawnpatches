@@ -8,7 +8,7 @@ All 41 patches are grouped into three player-facing INI sections (`[General]`, `
 | --- | --- | --- | --- |
 | `AllocInfoKeyFix` | D3D12 | Any | Fixes UE 5.5 D3D12 resource-allocation cache key bug to prevent repeated false cache misses. |
 | `ComputePsoCacheFast` | D3D12 | Any | Lock-free seqlock fast path for hot compute PSO cache lookups without reader contention. |
-| `D3D12ScatterUploadKeepCap` | D3D12 | Any | Retains scatter-upload staging `TArray` capacity across frames to eliminate repeated reallocs. |
+| `ScatterUploadKeepCap` | D3D12 | Any | Retains scatter-upload staging `TArray` capacity across frames to eliminate repeated reallocs. |
 | `D3D12SRVResidencyDedup` | D3D12 | Any | Deduplicates redundant SRV residency handle registrations inside D3D12 command recording. |
 | `PSOFirstUseGuard` | D3D12 | `CMPXCHG16B` | Checks `[stats+0] == -1` before executing `lock cmpxchg` on already-stamped PSOs. |
 | `NaniteCurrentHZBCull` | Nanite | Any | Builds current-frame Nanite-only FurthestHZB before non-Nanite deferred culling (zero 1-frame camera-turn lag). |
