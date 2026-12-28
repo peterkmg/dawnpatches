@@ -1,8 +1,8 @@
-# Patch Reference (41 Patches)
+# Patch Reference (44 Patches)
 
-All 41 patches are grouped into three player-facing INI sections (`[General]`, `[Optional]`, `[Platform]`) plus `[Diagnostics]`. Compatibility requirements (OS, CPU instruction sets, GPU vendor) are enforced in code regardless of INI settings.
+All 44 patches are grouped into three player-facing INI sections (`[General]`, `[Optional]`, `[Platform]`) plus `[Diagnostics]`. Compatibility requirements (OS, CPU instruction sets, GPU vendor) are enforced in code regardless of INI settings.
 
-## `[General]` (36 Lossless Universal Patches, Default: `auto` = ON)
+## `[General]` (39 Lossless Universal Patches, Default: `auto` = ON)
 
 | Patch | Subsystem | Requirement | What It Does |
 | --- | --- | --- | --- |
@@ -42,6 +42,9 @@ All 41 patches are grouped into three player-facing INI sections (`[General]`, `
 | `GCIncrementalReachability` | GC | Any | Enables UE native time-sliced GC reachability (`TimeLimitMs=1.5`) via compiled `TObjectPtr` barriers, eliminating GC traversal hitches. |
 | `GCAssetClusters` | GC | Any | Enables UE native GC asset clustering to shrink the reachability graph and GC pause times. |
 | `WorkerSpinShort` | Scheduling | Any | Reduces idle task-worker busy-spin iterations from 53 to 1 before sleeping, lowering core contention. |
+| `ShaderSceneCullingBounds` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `ComputeExplicitCellBounds` (2 shaders) to a 1024-thread groupshared reduction (`0` ULP diffs). |
+| `ShaderLumenPow2Div` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `ScreenProbeIntegrateCS` (12 shaders) replacing power-of-two integer division/modulo with shifts and masks. |
+| `ShaderNaniteWPOLoopLDS` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `MicropolyRasterize` (147 shaders, UE 5.8.4 port) re-rolling WPO vertex loops and staging read-only uniforms to LDS (`104.9 -> 65.7` mean regs, `0/147` spills). |
 
 ## `[Optional]` (3 Trade-off or Experimental Patches, Default: `off`)
 

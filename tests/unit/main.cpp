@@ -2,6 +2,9 @@
 #include "engine/d3d12_gc_gdf.hpp"
 #include "engine/nanite_pixel_shade_allowlist.hpp"
 #include "runtime/config.hpp"
+#include "runtime/dxbc.hpp"
+#include "runtime/dxil_bc.hpp"
+#include "runtime/dxil_ir.hpp"
 #include "runtime/patch.hpp"
 #include "runtime/pattern.hpp"
 #include "runtime/platform.hpp"
@@ -424,6 +427,99 @@ void test_allowlist_integrity() {
   }
 }
 
+void test_dxbc_dxil_codec() {
+  // Verify RFC-1321 MD5 test vector ("abc" -> 900150983cd24fb0d6963f7d28e17f72)
+  constexpr std::uint8_t kAbc[3] = {'a', 'b', 'c'};
+  auto md5 = ep::dxil::compute_md5(kAbc);
+  constexpr std::uint8_t kWantAbc[16] = {0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0,
+                                         0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72};
+  check(std::memcmp(md5.data(), kWantAbc, 16) == 0, "RFC-1321 MD5 test vector");
+
+  // Verify synthetic LLVM-3.7 bitcode + DXBC container round-trip and retail hash
+  ep::dxil::BcNode mod = ep::dxil::BcNode::make_block(ep::dxil::kModule);
+  mod.children.push_back(ep::dxil::BcNode::make_record(1, {1})); // MODULE_CODE_VERSION=1
+  ep::dxil::BcNode tb = ep::dxil::BcNode::make_block(ep::dxil::kTypeNew);
+  tb.children.push_back(ep::dxil::BcNode::make_record(1, {2}));
+  tb.children.push_back(ep::dxil::BcNode::make_record(2, {}));
+  tb.children.push_back(ep::dxil::BcNode::make_record(7, {32}));
+  mod.children.push_back(std::move(tb));
+
+  std::vector<std::uint8_t> bc;
+  check(ep::dxil::encode_bitcode({mod}, bc), "encode synthetic LLVM-3.7 bitcode");
+  std::vector<ep::dxil::BcNode> dec;
+  check(ep::dxil::decode_bitcode(bc, dec) && dec.size() == 1 && dec[0].id == ep::dxil::kModule,
+        "decode synthetic LLVM-3.7 bitcode");
+
+  ep::dxil::DxbcContainer c{};
+  c.version = 1;
+  ep::dxil::DxbcChunk ch{};
+  ch.fourcc = ep::dxil::kFourccDxil;
+  ch.data.resize(24 + bc.size(), 0);
+  std::uint32_t hdr[6] = {0x50066u, static_cast<std::uint32_t>((24 + bc.size()) / 4),
+                          ep::dxil::kFourccDxil, 0x106u, 16u, static_cast<std::uint32_t>(bc.size())};
+  std::memcpy(ch.data.data(), hdr, 24);
+  std::memcpy(ch.data.data() + 24, bc.data(), bc.size());
+  c.chunks.push_back(std::move(ch));
+
+  std::vector<std::uint8_t> ser;
+  check(ep::dxil::serialize_dxbc(c, ser), "serialize synthetic DXBC container");
+  auto rh = ep::dxil::compute_dxbc_retail_hash(ser);
+  check(std::memcmp(rh.data(), ser.data() + 4, 16) == 0, "DXBC retail hash self-consistent");
+
+  ep::dxil::DxbcContainer c2{};
+  check(ep::dxil::parse_dxbc(ser, c2) && c2.chunks.size() == 1, "parse synthetic DXBC container");
+
+  // Negative hardening tests: 32-bit chunk offset wrap (0xFFFFFFFC + 8 == 4), duplicate DXIL chunk, bad block length
+  {
+    std::vector<std::uint8_t> bad_off = ser;
+    std::uint32_t wrap_off = 0xfffffffcu;
+    std::memcpy(bad_off.data() + 32, &wrap_off, 4);
+    ep::dxil::DxbcContainer bad_c{};
+    ep::dxil::PsvQuickInfo bad_psv{};
+    check(!ep::dxil::parse_dxbc(bad_off, bad_c), "parse_dxbc rejects 32-bit wrapping chunk offset");
+    check(!ep::dxil::peek_dxbc_psv_info(bad_off, bad_psv), "peek_dxbc_psv_info rejects wrapping offset");
+  }
+  {
+    ep::dxil::DxbcContainer dup = c;
+    dup.chunks.push_back(c.chunks[0]); // duplicate DXIL chunk
+    std::vector<std::uint8_t> dup_ser;
+    check(ep::dxil::serialize_dxbc(dup, dup_ser), "serialize duplicate-DXIL test container");
+    ep::dxil::DxbcContainer dup_out{};
+    check(!ep::dxil::parse_dxbc(dup_ser, dup_out), "parse_dxbc rejects duplicate DXIL chunk");
+  }
+  {
+    // Verify add_groupshared_array emits >= 6 GLOBALVAR operands and create_loop_dont_unroll_md emits 2-operand node
+    ep::dxil::DxilModule ir{};
+    std::uint32_t i32_ty = ir.get_or_add_int_ty(32);
+    ir.add_groupshared_array(i32_ty, 16, 4);
+    std::uint32_t loop_md = ir.create_loop_dont_unroll_md();
+    (void)loop_md;
+    std::vector<ep::dxil::BcNode> ir_blocks;
+    std::vector<std::uint8_t> out_bc;
+    check(ir.serialize_to_bc(ir_blocks) && ep::dxil::encode_bitcode(ir_blocks, out_bc),
+          "serialize synthetic DxilModule with groupshared + llvm.loop");
+    std::vector<ep::dxil::BcNode> ir_roots;
+    check(ep::dxil::decode_bitcode(out_bc, ir_roots) && !ir_roots.empty(), "decode synthetic DxilModule");
+    bool saw_gv = false, gv_ok = false, saw_loop = false, loop_ok = false;
+    for (const auto& node : ir_roots[0].children) {
+      if (!node.is_block && node.rec.code == 7) {
+        saw_gv = true;
+        gv_ok = node.rec.ops.size() >= 6;
+      }
+      if (node.is_block && node.id == ep::dxil::kMetadata) {
+        for (const auto& mr : node.children) {
+          if (!mr.is_block && mr.rec.code == 5) {
+            saw_loop = true;
+            loop_ok = (mr.rec.ops.size() == 2);
+          }
+        }
+      }
+    }
+    check(saw_gv && gv_ok, "GLOBALVAR record has >= 6 operands (Microsoft BitcodeReader.cpp:3290)");
+    check(saw_loop && loop_ok, "llvm.loop distinct node has exactly 2 operands (DxilValidation.cpp:3025)");
+  }
+}
+
 void test_platform_and_registry() {
   ep::detect_platform();
   const auto& plat = ep::platform();
@@ -435,7 +531,7 @@ void test_platform_and_registry() {
   check(ep::is_patch_eligible(wine_only) == plat.is_wine, "WineOnly eligibility matches runtime");
 
   ep::register_builtin_patches();
-  check(ep::patch_count() == 41, "all 41 patches registered");
+  check(ep::patch_count() == 44, "all 44 patches registered");
   std::size_t n_gen = 0, n_opt = 0, n_plat = 0;
   for (std::size_t i = 0; i < ep::patch_count(); ++i) {
     const auto* p = ep::patch_at(i);
@@ -446,7 +542,7 @@ void test_platform_and_registry() {
   }
   std::printf("Registry sections: General=%zu Optional=%zu Platform=%zu (total=%zu)\n",
               n_gen, n_opt, n_plat, ep::patch_count());
-  check(n_gen + n_opt + n_plat == 41, "every patch assigned to General/Optional/Platform");
+  check(n_gen + n_opt + n_plat == 44, "every patch assigned to General/Optional/Platform");
 }
 } // namespace
 
@@ -457,6 +553,7 @@ int main() {
   test_gc_reference_batch_differential();
   test_chaos_slab_differential();
   test_allowlist_integrity();
+  test_dxbc_dxil_codec();
   test_platform_and_registry();
   if (g_fails == 0) {
     std::printf("PASS: all unit & differential tests succeeded\n");

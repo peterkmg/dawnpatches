@@ -46,6 +46,10 @@ void register_gc_mark_atomic();
   void register_rvt_scan();
   void register_worker_spin();
   void register_tick_batch();
+  // Wave 5: Runtime DXIL Shaders
+  void register_shader_scene_culling_bounds();
+  void register_shader_lumen_pow2_div();
+  void register_shader_nanite_wpo_loop_lds();
 } // namespace ep::patches
 
 namespace ep {
@@ -97,6 +101,10 @@ void register_builtin_patches() {
   register_rvt_scan();
   register_worker_spin();
   register_tick_batch();
+  // Wave 5: Runtime DXIL Shaders
+  register_shader_scene_culling_bounds();
+  register_shader_lumen_pow2_div();
+  register_shader_nanite_wpo_loop_lds();
 }
 
 } // namespace ep

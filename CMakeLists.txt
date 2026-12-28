@@ -30,6 +30,10 @@ set(EP_RUNTIME_SOURCES
   src/runtime/config.cpp
   src/runtime/registry.cpp
   src/runtime/diagnostics.cpp
+  src/runtime/dxbc.cpp
+  src/runtime/dxil_bc.cpp
+  src/runtime/dxil_ir.cpp
+  src/runtime/shader_hook.cpp
 )
 
 set(EP_PATCH_SOURCES
@@ -75,6 +79,9 @@ set(EP_PATCH_SOURCES
   src/patches/scene/rvt_scan.cpp
   src/patches/scheduling/worker_spin.cpp
   src/patches/scheduling/tick_batch.cpp
+  src/patches/shaders/scene_culling_bounds.cpp
+  src/patches/shaders/lumen_pow2_div.cpp
+  src/patches/shaders/nanite_wpo_loop_lds.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})

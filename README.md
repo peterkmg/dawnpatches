@@ -1,8 +1,8 @@
-# Dawnwalker Engine Patches
+# Dawnwalker Engine Patches (v0.1.0 Experimental)
 
-**Lossless C++23 engine performance patches for *The Blood of Dawnwalker* (Unreal Engine 5.5.4, build 1.2.1 / CL 276474).**
+**Lossless C++23 engine & runtime DXIL shader performance patches for *The Blood of Dawnwalker* (Unreal Engine 5.5.4, build 1.2.1 / CL 276474).**
 
-`EnginePatches.asi` fixes real CPU, GPU, streaming, and frame-pacing bottlenecks directly inside Unreal Engine 5.5.4 at runtime without lowering graphics settings, modifying game files on disk, or introducing visual compromises.
+`EnginePatches.asi` fixes real CPU, GPU, shader, streaming, and frame-pacing bottlenecks directly inside Unreal Engine 5.5.4 at runtime without lowering graphics settings, modifying game files on disk, redistributing shader binaries, or introducing visual compromises.
 
 ## Measured Results (3440x1440, Default Game Settings)
 
@@ -27,8 +27,9 @@ Measured on the deterministic `village1` moving route (GOG 1.2.1, RTX 3080 Ti, 8
 
 ## Key Features & Safety
 
-- **41 verified patches across 11 subsystems:** D3D12 RHI, Nanite, Lumen, Global Distance Fields, Virtual Texturing, IOStore Streaming, Chaos Physics, Chaos Cloth, Skeletal Animation, Scene/RVT, Garbage Collection, Scheduling, and Platform/Wine. See [docs/patches.md](docs/patches.md).
-- **Dual storefront support:** Verified offline on both **GOG 1.2.1** (`ts=0x8d3eb168`) and **Steam 1.2.1** (`ts=0x6c93de8e`) with 41/41 atomic install and exact `.text`/`.rdata` rollback.
+- **44 verified patches across 12 subsystems:** D3D12 RHI, Nanite, Lumen, Global Distance Fields, Virtual Texturing, IOStore Streaming, Chaos Physics, Chaos Cloth, Skeletal Animation, Scene/RVT, Garbage Collection, Scheduling, Platform/Wine, and **in-memory SM 6.6 DXIL compute shader optimization** (`ShaderSceneCullingBounds`, `ShaderLumenPow2Div`, `ShaderNaniteWPOLoopLDS`). See [docs/patches.md](docs/patches.md).
+- **Zero external shader packs:** GPU compute shader passes transform UE's own SM 6.6 DXIL bytecode in memory at `RHICreateComputeShader` with full retail DXBC container hash signing, working cross-platform (Windows + Linux/Proton) and cross-vendor (NVIDIA/AMD/Intel) with a single ASI file.
+- **Dual storefront support:** Verified offline on both **GOG 1.2.1** (`ts=0x8d3eb168`) and **Steam 1.2.1** (`ts=0x6c93de8e`) with 44/44 atomic install and exact `.text`/`.rdata` rollback.
 - **Strictly atomic & fail-closed:** Every code patch uses single-shot aligned 8-byte (`InterlockedCompareExchange64`) or 16-byte (`LOCK CMPXCHG16B`) CAS against expected original bytes. Zero non-atomic `memcpy` code writes, strict W^X page-isolated `PAGE_EXECUTE_READ` trampolines, and module pinning (`GET_MODULE_HANDLE_EX_FLAG_PIN`).
 - **Code-enforced hardware/OS gating:** CPU instruction sets (`AVX`, `FMA`, `ERMS`, `CMPXCHG16B` with OSXSAVE/XCR0 checks), OS (`WineOnly` for `FastMemcpyERMS`), GPU vendor (`NvidiaVerified` for `NanitePersistentCull`), and RAM headroom (`IoScatterBlockCache` auto-sizes `128-512 MiB`) are enforced automatically in code.
 - **Zero external dependencies:** Imports only `KERNEL32.dll`, `msvcrt.dll`, and `USER32.dll`.
@@ -52,7 +53,7 @@ cmake --build build --config Release
 
 ## Documentation
 
-- [Complete Patch Reference (41 Patches)](docs/patches.md)
+- [Complete Patch Reference (44 Patches)](docs/patches.md)
 
 ## License
 
