@@ -22,6 +22,13 @@ void register_gc_mark_atomic();
   void register_nanite_visible_bins();
   void register_dfshadow_single_pass();
   void register_pso_first_stamp();
+  // Wave 3: VirtualTexture + Streaming + Platform/Wine
+  void register_vt_direct_update2d();
+  void register_vt_residency_simd();
+  void register_vt_refault_guard();
+  void register_io_scatter_cache();
+  void register_io_sync_scatter();
+  void register_fast_memcpy_erms();
 } // namespace ep::patches
 
 namespace ep {
@@ -49,6 +56,13 @@ void register_builtin_patches() {
   register_nanite_visible_bins();
   register_dfshadow_single_pass();
   register_pso_first_stamp();
+  // Wave 3: VirtualTexture + Streaming + Platform/Wine
+  register_vt_direct_update2d();
+  register_vt_residency_simd();
+  register_vt_refault_guard();
+  register_io_scatter_cache();
+  register_io_sync_scatter();
+  register_fast_memcpy_erms();
 }
 
 } // namespace ep

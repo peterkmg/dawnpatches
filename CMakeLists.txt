@@ -53,6 +53,12 @@ set(EP_PATCH_SOURCES
   src/patches/nanite/visible_bins.cpp
   src/patches/d3d12/dfshadow_single_pass.cpp
   src/patches/d3d12/pso_first_stamp.cpp
+  src/patches/vt/direct_update2d.cpp
+  src/patches/vt/residency_simd.cpp
+  src/patches/vt/refault_guard.cpp
+  src/patches/streaming/io_scatter_cache.cpp
+  src/patches/streaming/io_sync_scatter.cpp
+  src/patches/platform/wine/fast_memcpy_erms.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})
