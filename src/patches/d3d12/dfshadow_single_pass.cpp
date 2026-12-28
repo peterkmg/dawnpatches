@@ -108,13 +108,10 @@ bool prepare() {
   std::uintptr_t call_disp = p_call + 11;
   std::uintptr_t orig_target = rel32_target(call_disp);
 
-  std::uint8_t* code = NearCodeSlab::reserve_rw(kTag, call_disp, 128);
+  std::uint8_t* code = NearCodeSlab::reserve_rw(kTag, call_disp, 160);
   if (!code) return false;
   std::uint8_t* w = code;
 
-  // inc qword ptr [rip + latch_calls]
-  *w++ = 0x48; *w++ = 0xff; *w++ = 0x05;
-  if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->latch_calls))) return false;
   // cmp dword ptr [rip + want_single], 0
   *w++ = 0x83; *w++ = 0x3d;
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->want_single), 1)) return false;
@@ -127,16 +124,19 @@ bool prepare() {
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->frame_compact), 4)) return false;
   std::memset(w, 0, 4);
   w += 4;
-  // mov eax, [rip + want_max_obj] ; mov [rip + frame_max_obj], eax ; jmp orig_target
+  // mov eax, [rip + want_max_obj] ; mov [rip + frame_max_obj], eax
   *w++ = 0x8b; *w++ = 0x05;
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->want_max_obj))) return false;
   *w++ = 0x89; *w++ = 0x05;
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->frame_max_obj))) return false;
+  // inc qword ptr [rip + latch_calls] (after both fields published) ; jmp orig_target
+  *w++ = 0x48; *w++ = 0xff; *w++ = 0x05;
+  if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->latch_calls))) return false;
   *w++ = 0xe9;
   if (!emit_rel32(w, orig_target)) return false;
 
   *je_off = static_cast<std::uint8_t>(w - (je_off + 1));
-  // stock_branch: copy *orig_compact and *orig_max_obj into frame_compact / frame_max_obj
+  // stock_branch: copy *orig_compact and *orig_max_obj into frame_compact / frame_max_obj, then inc latch_calls
   *w++ = 0x4c; *w++ = 0x8b; *w++ = 0x15;
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->orig_compact))) return false;
   *w++ = 0x41; *w++ = 0x8b; *w++ = 0x02;
@@ -147,6 +147,8 @@ bool prepare() {
   *w++ = 0x41; *w++ = 0x8b; *w++ = 0x02;
   *w++ = 0x89; *w++ = 0x05;
   if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->frame_max_obj))) return false;
+  *w++ = 0x48; *w++ = 0xff; *w++ = 0x05;
+  if (!emit_rel32(w, reinterpret_cast<std::uintptr_t>(&g_state->latch_calls))) return false;
   *w++ = 0xe9;
   if (!emit_rel32(w, orig_target)) return false;
 

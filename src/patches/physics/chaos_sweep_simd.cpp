@@ -93,12 +93,10 @@ std::uint8_t chaos_sweep_simd(const ue::FChaosAABBTreeView* tree, const double* 
 
   const __m128d v_zero = _mm_setzero_pd();
   const __m128d v_dblmax = _mm_set1_pd(1.7976931348623157e+308);
-  const __m128d v_start = _mm_loadu_pd(start);
-  const __m128d v_hext = _mm_loadu_pd(half_extents);
-  const __m128d v_sp_xy = _mm_add_pd(v_start, v_hext);
-  const __m128d v_sm_xy = _mm_sub_pd(v_start, v_hext);
-  const double sp_z = start[2] + half_extents[2];
-  const double sm_z = start[2] - half_extents[2];
+  const __m128d v_start_xy = _mm_loadu_pd(start);
+  const __m128d v_half_xy = _mm_loadu_pd(half_extents);
+  const double start_z = start[2];
+  const double half_z = half_extents[2];
   const int par_z = b_parallel[2] != 0;
   const double inv_z = par_z ? 0.0 : inv_dir[2];
   const __m128d v_inv_xy = _mm_set_pd(b_parallel[1] ? 0.0 : inv_dir[1], b_parallel[0] ? 0.0 : inv_dir[0]);
@@ -111,8 +109,8 @@ std::uint8_t chaos_sweep_simd(const ue::FChaosAABBTreeView* tree, const double* 
     for (; elem != end; ++elem) {
       if (ue::chaos::elem_filter_reject(elem, q_bit, sim_data)) continue;
       double toi = 0.0;
-      if (ue::chaos::sse2_slab_test(elem->bmin, elem->bmax, v_sp_xy, v_sm_xy, v_inv_xy, v_pm_xy,
-                                    v_zero, v_dblmax, sp_z, sm_z, inv_z, par_z, cur_len, toi)) {
+      if (ue::chaos::sse2_slab_test_sweep(elem->bmin, elem->bmax, v_start_xy, v_half_xy, v_inv_xy, v_pm_xy,
+                                          v_zero, v_dblmax, start_z, half_z, inv_z, par_z, cur_len, toi)) {
         std::uint8_t payload_copy[56];
         std::memcpy(payload_copy, elem->payload, 56);
         if (!ignore_noop && fn_should_ignore(visitor, payload_copy)) continue;
@@ -169,8 +167,8 @@ std::uint8_t chaos_sweep_simd(const ue::FChaosAABBTreeView* tree, const double* 
         for (; elem != end; ++elem) {
           if (ue::chaos::elem_filter_reject(elem, q_bit, sim_data)) continue;
           double toi = 0.0;
-          if (ue::chaos::sse2_slab_test(elem->bmin, elem->bmax, v_sp_xy, v_sm_xy, v_inv_xy, v_pm_xy,
-                                        v_zero, v_dblmax, sp_z, sm_z, inv_z, par_z, cur_len, toi)) {
+          if (ue::chaos::sse2_slab_test_sweep(elem->bmin, elem->bmax, v_start_xy, v_half_xy, v_inv_xy, v_pm_xy,
+                                              v_zero, v_dblmax, start_z, half_z, inv_z, par_z, cur_len, toi)) {
             std::uint8_t payload_copy[56];
             std::memcpy(payload_copy, elem->payload, 56);
             if (!ignore_noop && fn_should_ignore(visitor, payload_copy)) continue;
@@ -189,10 +187,10 @@ std::uint8_t chaos_sweep_simd(const ue::FChaosAABBTreeView* tree, const double* 
     }
 
     double toi0 = 0.0, toi1 = 0.0;
-    bool hit0 = ue::chaos::sse2_slab_test(node->bmin0, node->bmax0, v_sp_xy, v_sm_xy, v_inv_xy, v_pm_xy,
-                                          v_zero, v_dblmax, sp_z, sm_z, inv_z, par_z, cur_len, toi0);
-    bool hit1 = ue::chaos::sse2_slab_test(node->bmin1, node->bmax1, v_sp_xy, v_sm_xy, v_inv_xy, v_pm_xy,
-                                          v_zero, v_dblmax, sp_z, sm_z, inv_z, par_z, cur_len, toi1);
+    bool hit0 = ue::chaos::sse2_slab_test_sweep(node->bmin0, node->bmax0, v_start_xy, v_half_xy, v_inv_xy, v_pm_xy,
+                                                v_zero, v_dblmax, start_z, half_z, inv_z, par_z, cur_len, toi0);
+    bool hit1 = ue::chaos::sse2_slab_test_sweep(node->bmin1, node->bmax1, v_start_xy, v_half_xy, v_inv_xy, v_pm_xy,
+                                                v_zero, v_dblmax, start_z, half_z, inv_z, par_z, cur_len, toi1);
     if (hit0 || hit1) {
       if (__builtin_expect(stack_num + 2 > stack_cap, 0)) {
         NodeQueueEntry* nb = grow_stack(stack, inline_stack, stack_cap, stack_num);

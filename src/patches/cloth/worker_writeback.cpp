@@ -5,6 +5,7 @@
 #include "runtime/patch.hpp"
 #include "runtime/pattern.hpp"
 #include "runtime/registry.hpp"
+#include <windows.h>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -31,6 +32,8 @@ constexpr std::string_view kHeadPfPers =
 
 int g_ready = 0;
 std::atomic<bool> g_worker_active{false};
+std::atomic<std::int32_t> g_wk_entered{0};
+std::atomic<std::int32_t> g_pending_wb{0};
 std::atomic<std::int32_t> g_stat_worker_wb{0};
 std::atomic<std::int32_t> g_stat_gt_skipped{0};
 std::atomic<std::int32_t> g_stat_gt_fallback{0};
@@ -43,20 +46,25 @@ AtomicPatch8 g_patch_gt{}, g_patch_wk{}, g_patch_pf{};
 
 void worker_tick_and_write(void* proxy) {
   g_fn_proxy_tick(proxy);
+  g_wk_entered.fetch_add(1, std::memory_order_acq_rel);
   if (g_worker_active.load(std::memory_order_acquire) && proxy) {
     auto* flag = reinterpret_cast<volatile std::uint8_t*>(static_cast<std::uint8_t*>(proxy) + 0x188);
     if (*flag == 1) {
       g_fn_write_sim(proxy);
+      g_pending_wb.fetch_add(1, std::memory_order_acq_rel);
       *flag = 2;
       g_stat_worker_wb.fetch_add(1, std::memory_order_relaxed);
     }
   }
+  g_wk_entered.fetch_sub(1, std::memory_order_release);
 }
 
 void gt_complete_write(void* proxy) {
   if (proxy) {
     auto* flag = reinterpret_cast<volatile std::uint8_t*>(static_cast<std::uint8_t*>(proxy) + 0x188);
     if (*flag == 2) {
+      *flag = 0;
+      g_pending_wb.fetch_sub(1, std::memory_order_release);
       g_stat_gt_skipped.fetch_add(1, std::memory_order_relaxed);
       return;
     }
@@ -191,9 +199,17 @@ int set_enabled(bool enable) {
   }
   restore_patch8(kTag, g_patch_pf);
   g_worker_active.store(false, std::memory_order_release);
-  restore_patch8(kTag, g_patch_wk);
-  restore_patch8(kTag, g_patch_gt);
-  return 0;
+  if (!restore_patch8(kTag, g_patch_wk)) return -1;
+  for (int i = 0; i < 50 && (g_wk_entered.load(std::memory_order_acquire) != 0 ||
+                             g_pending_wb.load(std::memory_order_acquire) > 0); ++i) {
+    Sleep(1);
+  }
+  if (g_wk_entered.load(std::memory_order_acquire) != 0 ||
+      g_pending_wb.load(std::memory_order_acquire) > 0) {
+    // Keep GT consumer installed until all flag==2 worker writebacks have been consumed.
+    return -1;
+  }
+  return restore_patch8(kTag, g_patch_gt) ? 0 : 1;
 }
 
 void report_stats(FILE* f) {

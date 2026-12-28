@@ -75,7 +75,7 @@ struct DeferSlot {
   const TArrayRaw* ref_inv;
   const void* ref_skel;
   std::int32_t lod_idx;
-  std::int32_t pending;
+  std::atomic<std::int32_t> pending;
   std::int32_t has_vis;
   TArrayRaw vis_arr;
   std::uint8_t vis_buf[kMaxVisBones];
@@ -100,6 +100,8 @@ thread_local std::uint8_t* tls_active_ctx = nullptr;
 
 std::atomic<std::int64_t> g_st_deferred{0}, g_st_worker_ran{0}, g_st_fb_asset{0}, g_st_fb_override{0};
 std::atomic<std::int64_t> g_st_fb_lod{0}, g_st_fb_bnum{0}, g_st_fb_vis{0}, g_st_fb_cap{0}, g_st_fb_slot{0}, g_st_in_flight{0};
+std::atomic<bool> g_enabled{false};
+std::atomic<std::int32_t> g_rtl_entered{0};
 int g_ready = 0;
 
 inline unsigned slot_idx(const void* ctx) {
@@ -149,8 +151,11 @@ void hook_fill_sim_ctx(void* proxy, float dt) {
 }
 
 void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx, const void* extra_bones) {
+  g_rtl_entered.fetch_add(1, std::memory_order_acq_rel);
   std::uint8_t* ctx = tls_active_ctx;
-  if (!ctx || reinterpret_cast<std::uint8_t*>(out_rtl) != ctx + 0x88 || !comp || lod_idx < 0) {
+  if (!g_enabled.load(std::memory_order_acquire) || !ctx ||
+      reinterpret_cast<std::uint8_t*>(out_rtl) != ctx + 0x88 || !comp || lod_idx < 0) {
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -159,6 +164,7 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   const void* asset = g_native_get_skinned_asset(comp);
   if (!asset) {
     g_st_fb_asset.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -167,6 +173,7 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   const auto* override_sp = static_cast<const void* const*>(reinterpret_cast<VCallPtrFn>(comp_vtbl[0xb80 / 8])(comp));
   if (override_sp && *override_sp != nullptr) {
     g_st_fb_override.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -178,6 +185,7 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   if (!render_data || !ref_skel || !ref_inv || ref_inv->num <= 0 ||
       lod_idx >= *reinterpret_cast<const std::int32_t*>(static_cast<const std::uint8_t*>(render_data) + 8)) {
     g_st_fb_lod.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -185,11 +193,13 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   const auto* bone_trans = reinterpret_cast<const TArrayRaw*>(ctx + 0x78);
   if (bone_trans->num < ref_inv->num || !bone_trans->data) {
     g_st_fb_bnum.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
   if (out_rtl->max < ref_inv->num || !out_rtl->data) {
     g_st_fb_cap.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -207,6 +217,7 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   bool need_vis = !all_bones_visible(vis_src);
   if (need_vis && bone_trans->num > kMaxVisBones) {
     g_st_fb_vis.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -217,15 +228,17 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
   for (unsigned probe = 0; probe < 8; ++probe) {
     DeferSlot* s = &g_slots[(base + probe) & (kNumSlots - 1)];
     AcquireSRWLockExclusive(&s->lock);
-    if (!s->pending || s->context == ctx) {
+    bool sp = s->pending.load(std::memory_order_relaxed) != 0;
+    if (!sp || s->context == ctx) {
       chosen = s;
-      was_pending = (s->pending != 0);
+      was_pending = sp;
       break;
     }
     ReleaseSRWLockExclusive(&s->lock);
   }
   if (!chosen) {
     g_st_fb_slot.fetch_add(1, std::memory_order_relaxed);
+    g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
     return;
   }
@@ -253,10 +266,11 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
     }
     chosen->vis_arr = {chosen->vis_buf, nb, kMaxVisBones};
   }
-  chosen->pending = 1;
+  if (!was_pending) g_st_in_flight.fetch_add(1, std::memory_order_acq_rel);
+  chosen->pending.store(1, std::memory_order_release);
   ReleaseSRWLockExclusive(&chosen->lock);
-  if (!was_pending) g_st_in_flight.fetch_add(1, std::memory_order_relaxed);
   g_st_deferred.fetch_add(1, std::memory_order_relaxed);
+  g_rtl_entered.fetch_sub(1, std::memory_order_release);
 }
 
 std::uint8_t hook_proxy_tick(void* proxy) {
@@ -266,7 +280,7 @@ std::uint8_t hook_proxy_tick(void* proxy) {
       unsigned base = slot_idx(ctx);
       for (unsigned probe = 0; probe < 8; ++probe) {
         DeferSlot* s = &g_slots[(base + probe) & (kNumSlots - 1)];
-        if (s->pending && s->context == ctx) {
+        if (s->pending.load(std::memory_order_acquire) != 0) {
           const void *asset = nullptr, *render_data = nullptr, *ref_skel = nullptr;
           const TArrayRaw* ref_inv = nullptr;
           std::int32_t lod_idx = -1;
@@ -274,7 +288,7 @@ std::uint8_t hook_proxy_tick(void* proxy) {
           TArrayRaw local_vis{nullptr, 0, 0};
           std::uint8_t local_vis_buf[kMaxVisBones];
           AcquireSRWLockExclusive(&s->lock);
-          if (s->pending && s->context == ctx) {
+          if (s->pending.load(std::memory_order_relaxed) != 0 && s->context == ctx) {
             asset = s->skinned_asset;
             render_data = s->render_data;
             ref_inv = s->ref_inv;
@@ -285,13 +299,12 @@ std::uint8_t hook_proxy_tick(void* proxy) {
               std::memcpy(local_vis_buf, s->vis_buf, static_cast<std::size_t>(s->vis_arr.num));
               local_vis = {local_vis_buf, s->vis_arr.num, kMaxVisBones};
             }
-            s->pending = 0;
+            s->pending.store(0, std::memory_order_release);
             s->context = nullptr;
             run = true;
           }
           ReleaseSRWLockExclusive(&s->lock);
           if (run) {
-            g_st_in_flight.fetch_sub(1, std::memory_order_relaxed);
             auto* out_rtl = reinterpret_cast<TArrayRaw*>(ctx + 0x88);
             const auto* bone_trans = reinterpret_cast<const TArrayRaw*>(ctx + 0x78);
             std::int32_t n = ref_inv->num;
@@ -309,6 +322,7 @@ std::uint8_t hook_proxy_tick(void* proxy) {
                                ref_inv, ref_skel, render_data, lod_idx, extra_bones, nullptr);
             g_native_rel_sp(&sp);
             g_st_worker_ran.fetch_add(1, std::memory_order_relaxed);
+            g_st_in_flight.fetch_sub(1, std::memory_order_release);
             break;
           }
         }
@@ -367,22 +381,27 @@ bool prepare() {
   absjump(cave + 0x00, reinterpret_cast<const void*>(&hook_fill_sim_ctx));
   g_orig_fill_sim = reinterpret_cast<FillSimCtxFn>(f_fill_sim);
 
-  // Patch the specific GetCurrentRefToLocalMatrices call sequence at f_rtl_site + 94
-  // (mod16 == 0 -> single 8-byte atomic write on both GOG and Steam, zero overhead on other callers)
-  std::uintptr_t rtl_patch_site = f_rtl_site + 94;
+  // Patch right AFTER `44 8B 47 04` (`mov r8d, [rdi+4]` at f_rtl_site+93) at f_rtl_site+97
+  // (`4D 8B CF 48 8B D6 48 8B CB`, mod8 == 3 -> single 8-byte atomic write on both GOG and Steam),
+  // preserving native r8d LOD load intact and replaying the remaining 9 setup bytes in the cave.
+  std::uintptr_t rtl_patch_site = f_rtl_site + 97;
+  if (!match_bytes(f_rtl_site + 93, "44 8B 47 04 4D 8B CF 48 8B D6 48 8B CB E8")) {
+    log_msg(kTag, "GetCurrentRefToLocalMatrices arg setup bytes mismatch");
+    return false;
+  }
   std::uint8_t* rtl_cave = cave + 0x60;
-  std::memcpy(rtl_cave, reinterpret_cast<const void*>(rtl_patch_site), 12); // mov r8d,[rdi+4]; mov r9,r15; mov rdx,rsi; mov rcx,rbx
+  std::memcpy(rtl_cave, reinterpret_cast<const void*>(rtl_patch_site), 9); // mov r9,r15; mov rdx,rsi; mov rcx,rbx
   auto fn_rtl = reinterpret_cast<std::uintptr_t>(&hook_get_cur_rtl);
-  rtl_cave[12] = 0x48;
-  rtl_cave[13] = 0xb8;
-  std::memcpy(rtl_cave + 14, &fn_rtl, 8);
-  rtl_cave[22] = 0xff;
-  rtl_cave[23] = 0xd0; // call rax
-  auto rtl_cave_end = reinterpret_cast<std::uintptr_t>(rtl_cave + 29);
+  rtl_cave[9] = 0x48;
+  rtl_cave[10] = 0xb8;
+  std::memcpy(rtl_cave + 11, &fn_rtl, 8);
+  rtl_cave[19] = 0xff;
+  rtl_cave[20] = 0xd0; // call rax
+  auto rtl_cave_end = reinterpret_cast<std::uintptr_t>(rtl_cave + 26);
   if (!fits_rel32(rtl_cave_end, rtl_ret)) return false;
   auto rtl_back = static_cast<std::int32_t>(static_cast<std::int64_t>(rtl_ret) - static_cast<std::int64_t>(rtl_cave_end));
-  rtl_cave[24] = 0xe9;
-  std::memcpy(rtl_cave + 25, &rtl_back, 4);
+  rtl_cave[21] = 0xe9;
+  std::memcpy(rtl_cave + 22, &rtl_back, 4);
   g_orig_get_rtl = reinterpret_cast<GetCurRtlFn>(f_get_rtl);
 
   absjump(cave + 0xc0, reinterpret_cast<const void*>(&hook_proxy_tick));
@@ -436,19 +455,30 @@ int set_enabled(bool enable) {
   if (!prepare()) return 0;
   if (enable) {
     PatchTransaction tx;
-    if (!tx.apply(kTag, g_patch_tick) || !tx.apply(kTag, g_patch_adddef) ||
-        !tx.apply(kTag, g_patch_get_rtl) || !tx.apply(kTag, g_patch_fill)) {
+    if (!tx.apply(kTag, g_patch_tick) || !tx.apply(kTag, g_patch_adddef)) return 0;
+    g_enabled.store(true, std::memory_order_release);
+    if (!tx.apply(kTag, g_patch_get_rtl) || !tx.apply(kTag, g_patch_fill)) {
+      g_enabled.store(false, std::memory_order_release);
       return 0;
     }
     tx.commit();
     return 1;
   }
+  g_enabled.store(false, std::memory_order_release);
   restore_patch8(kTag, g_patch_fill);
   restore_patch8(kTag, g_patch_get_rtl);
   restore_patch8(kTag, g_patch_adddef);
-  for (int i = 0; i < 20 && g_st_in_flight.load(std::memory_order_relaxed) > 0; ++i) Sleep(1);
-  restore_patch8(kTag, g_patch_tick);
-  return 0;
+  for (int i = 0; i < 50 && (g_rtl_entered.load(std::memory_order_acquire) != 0 ||
+                             g_st_in_flight.load(std::memory_order_acquire) > 0); ++i) {
+    Sleep(1);
+  }
+  if (g_rtl_entered.load(std::memory_order_acquire) != 0 ||
+      g_st_in_flight.load(std::memory_order_acquire) > 0) {
+    log_msg(kTag, "deferring tick hook teardown while %lld cloth context(s) remain pending",
+            static_cast<long long>(g_st_in_flight.load(std::memory_order_acquire)));
+    return -1;
+  }
+  return restore_patch8(kTag, g_patch_tick) ? 0 : 1;
 }
 
 void report_stats(FILE* f) {

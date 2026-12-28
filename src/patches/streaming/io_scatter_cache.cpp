@@ -306,9 +306,10 @@ bool verify_scatter_dests(const ue::FIoCompressedBlockView* b, const std::uint8_
 
 bool validate_hit_exact(void* self, ue::FIoCompressedBlockView* b,
                         const std::uint8_t* cached_uncomp, std::uint32_t uncomp_size) {
-  if (!verify_scatter_dests(b, cached_uncomp)) return false;
+  bool pre_ok = verify_scatter_dests(b, cached_uncomp);
+  // Always replay native scatter so even a pre-check mismatch leaves exact native output in destinations.
   g_orig_scatter(self, b, 0);
-  if (b->failed != 0) return false;
+  if (!pre_ok || b->failed != 0) return false;
   if (b->ctx) {
     if (!b->ctx->uncomp_buf || b->ctx->uncomp_buf_size < uncomp_size ||
         !fast_memeq_avx2(cached_uncomp, b->ctx->uncomp_buf, uncomp_size)) {
@@ -589,6 +590,8 @@ bool prepare() {
     want_sets >>= 1;
   }
   if (!g_arena) {
+    FlsFree(g_fls_scratch);
+    g_fls_scratch = FLS_OUT_OF_INDEXES;
     log_msg(kTag, "arena alloc failed");
     return false;
   }

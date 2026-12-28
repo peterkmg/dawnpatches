@@ -238,6 +238,7 @@ extern "C" void ep_gdf_inject(std::byte* vs) {
     if (g_mode.compare_exchange_strong(expected, static_cast<std::int32_t>(Mode::Off), std::memory_order_acq_rel)) {
       restore_patch8("GdfPendingDefer", g_patch_cons);
       restore_patch8("GdfPendingDefer", g_patch_loop);
+      restore_patch8("GdfPendingDefer", g_patch_call);
     }
     ReleaseSRWLockExclusive(&g_lifecycle_lock);
   }
@@ -381,7 +382,12 @@ int set_gdf_pending_defer(bool enable) {
     return (ok1 && ok2 && ok3) ? 0 : 1;
   }
 
-  if (g_mode.load(std::memory_order_acquire) == static_cast<std::int32_t>(Mode::On)) {
+  auto cur = static_cast<Mode>(g_mode.load(std::memory_order_acquire));
+  if (cur == Mode::Off) {
+    ReleaseSRWLockExclusive(&g_lifecycle_lock);
+    return 0;
+  }
+  if (cur == Mode::On) {
     g_mode.store(static_cast<std::int32_t>(Mode::Flush), std::memory_order_release);
     log_msg("GdfPendingDefer", "draining deferred clipmaps (passed=%lld deferred=%lld injected=%lld)",
             static_cast<long long>(g_passed.load(std::memory_order_relaxed)),
@@ -389,7 +395,7 @@ int set_gdf_pending_defer(bool enable) {
             static_cast<long long>(g_injected.load(std::memory_order_relaxed)));
   }
   ReleaseSRWLockExclusive(&g_lifecycle_lock);
-  return 0;
+  return -1;
 }
 
 Patch g_gdf_patch{

@@ -995,8 +995,9 @@ int set_enabled(bool enable) {
     tx.commit();
     return 1;
   }
-  restore_patch8(kTag, g_patch_vsm);
-  restore_patch8(kTag, g_patch_begin);
+  if (!restore_patch8(kTag, g_patch_vsm) || !restore_patch8(kTag, g_patch_begin)) {
+    return -1;
+  }
   for (int i = 0; i < 50 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
   if (g_in_flight.load(std::memory_order_acquire) != 0) {
     // Keep downstream hooks intact while visibility workers are still active; retry next poll.

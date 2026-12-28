@@ -101,14 +101,16 @@ inline __attribute__((always_inline)) bool elem_filter_reject(const FChaosBvhEle
   return false;
 }
 
-inline __attribute__((always_inline)) bool sse2_slab_test(const double* bmin, const double* bmax,
-                                                          __m128d v_sp_xy, __m128d v_sm_xy,
-                                                          __m128d v_inv_xy, __m128d v_pm_xy,
-                                                          __m128d v_zero, __m128d v_dblmax,
-                                                          double sp_z, double sm_z, double inv_z, int par_z,
-                                                          double cur_len, double& out_toi) {
-  __m128d dmin_xy = _mm_sub_pd(_mm_loadu_pd(bmin), v_sp_xy);
-  __m128d dmax_xy = _mm_sub_pd(_mm_loadu_pd(bmax), v_sm_xy);
+// Exact sweep slab test matching stock `(bmin - half) - start` and `(bmax + half) - start` double rounding.
+inline __attribute__((always_inline)) bool sse2_slab_test_sweep(const double* bmin, const double* bmax,
+                                                                __m128d v_start_xy, __m128d v_half_xy,
+                                                                __m128d v_inv_xy, __m128d v_pm_xy,
+                                                                __m128d v_zero, __m128d v_dblmax,
+                                                                double start_z, double half_z,
+                                                                double inv_z, int par_z,
+                                                                double cur_len, double& out_toi) {
+  __m128d dmin_xy = _mm_sub_pd(_mm_sub_pd(_mm_loadu_pd(bmin), v_half_xy), v_start_xy);
+  __m128d dmax_xy = _mm_sub_pd(_mm_add_pd(_mm_loadu_pd(bmax), v_half_xy), v_start_xy);
 
   __m128d pout_xy = _mm_and_pd(_mm_or_pd(_mm_cmpgt_pd(dmin_xy, v_zero), _mm_cmpgt_pd(v_zero, dmax_xy)), v_pm_xy);
   if (__builtin_expect(_mm_movemask_pd(pout_xy) != 0, 0)) return false;
@@ -124,13 +126,55 @@ inline __attribute__((always_inline)) bool sse2_slab_test(const double* bmin, co
   __m128d te_v = _mm_max_sd(_mm_max_sd(lo_xy, _mm_unpackhi_pd(lo_xy, lo_xy)), v_zero);
   __m128d tx_v = _mm_min_sd(_mm_min_sd(hi_xy, _mm_unpackhi_pd(hi_xy, hi_xy)), v_dblmax);
 
-  double dmin_z = bmin[2] - sp_z;
-  double dmax_z = bmax[2] - sm_z;
+  double dmin_z = (bmin[2] - half_z) - start_z;
+  double dmax_z = (bmax[2] + half_z) - start_z;
   if (__builtin_expect(par_z, 0)) {
     if (dmin_z > 0.0 || 0.0 > dmax_z) return false;
   } else {
     __m128d z1 = _mm_set_sd(dmin_z * inv_z);
     __m128d z2 = _mm_set_sd(dmax_z * inv_z);
+    te_v = _mm_max_sd(te_v, _mm_min_sd(z1, z2));
+    tx_v = _mm_min_sd(tx_v, _mm_max_sd(z1, z2));
+  }
+
+  double t_enter = _mm_cvtsd_f64(te_v);
+  double t_exit = _mm_cvtsd_f64(tx_v);
+  if (t_enter > t_exit || t_enter > cur_len || t_exit < 0.0) return false;
+  out_toi = t_enter;
+  return true;
+}
+
+// Exact raycast slab test matching stock cvtpd2ps -> cvtps2pd VectorSelect float32 rounding.
+inline __attribute__((always_inline)) bool sse2_slab_test_raycast(const double* bmin, const double* bmax,
+                                                                  __m128d v_start_xy,
+                                                                  __m128d v_inv_xy, __m128d v_pm_xy,
+                                                                  __m128d v_zero, __m128d v_dblmax,
+                                                                  double start_z, double inv_z, int par_z,
+                                                                  double cur_len, double& out_toi) {
+  __m128d dmin_xy = _mm_sub_pd(_mm_loadu_pd(bmin), v_start_xy);
+  __m128d dmax_xy = _mm_sub_pd(_mm_loadu_pd(bmax), v_start_xy);
+
+  __m128d pout_xy = _mm_and_pd(_mm_or_pd(_mm_cmpgt_pd(dmin_xy, v_zero), _mm_cmpgt_pd(v_zero, dmax_xy)), v_pm_xy);
+  if (__builtin_expect(_mm_movemask_pd(pout_xy) != 0, 0)) return false;
+
+  __m128d raw1_xy = _mm_cvtps_pd(_mm_cvtpd_ps(_mm_mul_pd(dmin_xy, v_inv_xy)));
+  __m128d raw2_xy = _mm_cvtps_pd(_mm_cvtpd_ps(_mm_mul_pd(dmax_xy, v_inv_xy)));
+  __m128d t1_xy = _mm_andnot_pd(v_pm_xy, raw1_xy);
+  __m128d t2_xy = _mm_or_pd(_mm_andnot_pd(v_pm_xy, raw2_xy), _mm_and_pd(v_pm_xy, v_dblmax));
+
+  __m128d lo_xy = _mm_min_pd(t1_xy, t2_xy);
+  __m128d hi_xy = _mm_max_pd(t1_xy, t2_xy);
+
+  __m128d te_v = _mm_max_sd(_mm_max_sd(lo_xy, _mm_unpackhi_pd(lo_xy, lo_xy)), v_zero);
+  __m128d tx_v = _mm_min_sd(_mm_min_sd(hi_xy, _mm_unpackhi_pd(hi_xy, hi_xy)), v_dblmax);
+
+  double dmin_z = bmin[2] - start_z;
+  double dmax_z = bmax[2] - start_z;
+  if (__builtin_expect(par_z, 0)) {
+    if (dmin_z > 0.0 || 0.0 > dmax_z) return false;
+  } else {
+    __m128d z1 = _mm_set_sd(static_cast<double>(static_cast<float>(dmin_z * inv_z)));
+    __m128d z2 = _mm_set_sd(static_cast<double>(static_cast<float>(dmax_z * inv_z)));
     te_v = _mm_max_sd(te_v, _mm_min_sd(z1, z2));
     tx_v = _mm_min_sd(tx_v, _mm_max_sd(z1, z2));
   }

@@ -36,10 +36,11 @@ bool prepare() {
 
   std::uintptr_t s1 = p1 + 40;
   std::uintptr_t s2 = p2 + 48;
-  bool s1_pre = ((s1 & 15u) + 5u > 16u);
-  bool s2_pre = ((s2 & 15u) + 5u > 16u);
-  if (s1_pre) s1 = p1 + 32; // `8B 42 08` (mov eax, [rdx+8]) immediately after prefetchw
-  if (s2_pre) s2 = p2 + 39; // `41 8B 40 08` (mov eax, [r8+8]) immediately after prefetchw
+  // If the 5-byte JMP at the lock cmpxchg site straddles a 16-byte boundary (e.g. Steam site 2),
+  // move to the exact 5-byte `mov ecx, eax; and ecx, r8d/r9d` CAS-retry loop head (`p1+35` / `p2+43`),
+  // which is the exact `jnz` retry target so any in-flight native CAS retry enters the cave cleanly.
+  if (((s1 & 15u) + 5u) > 16u) s1 = p1 + 35;
+  if (((s2 & 15u) + 5u) > 16u) s2 = p2 + 43;
 
   std::uintptr_t lose1 = p1 + 62;
   std::uintptr_t win1 = lose1 + *reinterpret_cast<const std::int8_t*>(p1 + 61);
@@ -63,22 +64,15 @@ bool prepare() {
     return true;
   };
 
-  std::size_t off1 = s1_pre ? 3u : 0u;
-  std::size_t off2 = s2_pre ? 4u : 0u;
   std::int32_t d1_reach = 0, d1_win = 0, d1_lose = 0;
   std::int32_t d2_reach = 0, d2_win = 0, d2_lose = 0;
-  if (!rel(c1 + off1 + 0x10, reach1, d1_reach) || !rel(c1 + off1 + 0x1c, win1, d1_win) ||
-      !rel(c1 + off1 + 0x21, lose1, d1_lose) ||
-      !rel(c2 + off2 + 0x10, reach2, d2_reach) || !rel(c2 + off2 + 0x1d, win2, d2_win) ||
-      !rel(c2 + off2 + 0x22, lose2, d2_lose)) {
+  if (!rel(c1 + 0x10, reach1, d1_reach) || !rel(c1 + 0x1c, win1, d1_win) ||
+      !rel(c1 + 0x21, lose1, d1_lose) ||
+      !rel(c2 + 0x10, reach2, d2_reach) || !rel(c2 + 0x1d, win2, d2_win) ||
+      !rel(c2 + 0x22, lose2, d2_lose)) {
     return false;
   }
 
-  if (s1_pre) {
-    c1[0] = 0x8B;
-    c1[1] = 0x42;
-    c1[2] = 0x08; // mov eax, [rdx+8]
-  }
   std::uint8_t k1[0x21] = {
       0x41, 0x85, 0xC1, 0x74, 0x17, 0x8B, 0xC8, 0x41, 0x23, 0xC8,
       0x0B, 0x0D, 0, 0, 0, 0,
@@ -89,14 +83,8 @@ bool prepare() {
   std::memcpy(k1 + 0x0c, &d1_reach, 4);
   std::memcpy(k1 + 0x18, &d1_win, 4);
   std::memcpy(k1 + 0x1d, &d1_lose, 4);
-  std::memcpy(c1 + off1, k1, sizeof(k1));
+  std::memcpy(c1, k1, sizeof(k1));
 
-  if (s2_pre) {
-    c2[0] = 0x41;
-    c2[1] = 0x8B;
-    c2[2] = 0x40;
-    c2[3] = 0x08; // mov eax, [r8+8]
-  }
   std::uint8_t k2[0x22] = {
       0x41, 0x85, 0xC2, 0x74, 0x18, 0x8B, 0xC8, 0x41, 0x23, 0xC9,
       0x0B, 0x0D, 0, 0, 0, 0,
@@ -107,7 +95,7 @@ bool prepare() {
   std::memcpy(k2 + 0x0c, &d2_reach, 4);
   std::memcpy(k2 + 0x19, &d2_win, 4);
   std::memcpy(k2 + 0x1e, &d2_lose, 4);
-  std::memcpy(c2 + off2, k2, sizeof(k2));
+  std::memcpy(c2, k2, sizeof(k2));
 
   if (!NearCodeSlab::seal_rx(cv, 0x80)) return false;
 

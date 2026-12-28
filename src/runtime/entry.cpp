@@ -123,9 +123,17 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     g_self_module = hinst;
     g_attach_tid = GetCurrentThreadId();
     DisableThreadLibraryCalls(hinst);
+    // Pin our own module before spawning the bootstrap thread so an immediate external FreeLibrary
+    // cannot unmap the fallback thread entry point or active code caves.
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                            reinterpret_cast<LPCWSTR>(&DllMain), &pinned)) {
+      return TRUE;
+    }
     // Do not run pattern scanning or I/O under the Windows loader lock.
     // Ultimate ASI Loader calls InitializeASI() directly; older loaders use the fallback thread.
-    CreateThread(nullptr, 0, fallback_bootstrap_thread, nullptr, 0, nullptr);
+    HANDLE th = CreateThread(nullptr, 0, fallback_bootstrap_thread, nullptr, 0, nullptr);
+    if (th) CloseHandle(th);
   }
   return TRUE;
 }

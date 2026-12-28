@@ -79,6 +79,7 @@ BuildHzbFn g_fn_build_hzb = nullptr;
 
 int g_ready = 0;
 std::atomic<bool> g_enabled{false};
+std::atomic<std::int32_t> g_bdc_entered{0};
 std::atomic<std::int32_t> g_in_flight{0};
 std::atomic<bool> g_cfg_stats{false};
 std::atomic<std::int32_t> g_cfg_min_draws{64};
@@ -135,12 +136,15 @@ void flush_pending_if_any(bool count_early) {
 
 void hook_bdc(void* mgr, void* gb, void* gpuscene) {
   auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+  g_bdc_entered.fetch_add(1, std::memory_order_acq_rel);
   if (ret == g_ret_render_bdc && g_enabled.load(std::memory_order_acquire)) {
     if (tls_pending.active) flush_pending_if_any(true);
     tls_pending = {true, mgr, gb, gpuscene};
-    g_in_flight.fetch_add(1, std::memory_order_acquire);
+    g_in_flight.fetch_add(1, std::memory_order_acq_rel);
+    g_bdc_entered.fetch_sub(1, std::memory_order_release);
     return;
   }
+  g_bdc_entered.fetch_sub(1, std::memory_order_release);
   if (tls_pending.active) flush_pending_if_any(true);
   g_orig_bdc(mgr, gb, gpuscene);
 }
@@ -456,9 +460,13 @@ int set_enabled(bool enable) {
     return 1;
   }
   g_enabled.store(false, std::memory_order_release);
-  restore_patch8(kTag, g_patch_bdc);
-  for (int i = 0; i < 50 && g_in_flight.load(std::memory_order_acquire) != 0; ++i) Sleep(1);
-  if (g_in_flight.load(std::memory_order_acquire) != 0) {
+  if (!restore_patch8(kTag, g_patch_bdc)) return -1;
+  for (int i = 0; i < 50 && (g_bdc_entered.load(std::memory_order_acquire) != 0 ||
+                             g_in_flight.load(std::memory_order_acquire) != 0); ++i) {
+    Sleep(1);
+  }
+  if (g_bdc_entered.load(std::memory_order_acquire) != 0 ||
+      g_in_flight.load(std::memory_order_acquire) != 0) {
     // Keep downstream hooks intact while deferred BeginDeferredCulling work is still in flight.
     log_msg(kTag, "deferring hook teardown while %d frame(s) remain in flight",
             g_in_flight.load(std::memory_order_acquire));

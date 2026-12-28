@@ -113,15 +113,17 @@ void apply_all_patches() {
     }
 
     int ask_code = want ? 2 : 1;
-    if (want == p->active || p->last_asked == ask_code) continue;
+    if ((want == p->active && !p->draining) || p->last_asked == ask_code) continue;
     p->last_asked = ask_code;
 
     int res = p->set(want);
     if (res < 0) {
-      // Engine state not initialized yet; allow retry on next poll
+      // Engine state not initialized yet or live teardown still draining; allow retry or re-enable next poll.
+      p->draining = !want && p->active;
       p->last_asked = 0;
       continue;
     }
+    p->draining = false;
     p->active = (res != 0);
     if (p->active == want) {
       log_msg(p->meta.key, "%s", p->active ? "on" : "off");

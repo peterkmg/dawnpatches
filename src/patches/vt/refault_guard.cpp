@@ -42,18 +42,20 @@ struct GhostEntry {
 };
 
 struct RefaultStats {
-  std::uint64_t checks;
-  std::uint64_t locked_allow;
-  std::uint64_t empty_allow;
-  std::uint64_t stock_reject;
-  std::uint64_t refault_hits;
-  std::uint64_t refault_blocks;
-  std::uint64_t refault_allow_old;
-  std::uint64_t new_allocs;
-  std::uint64_t warm_evicts;
-  std::uint64_t cold_evicts;
-  std::uint64_t bad_bounds;
+  std::atomic<std::uint64_t> checks{0};
+  std::atomic<std::uint64_t> locked_allow{0};
+  std::atomic<std::uint64_t> empty_allow{0};
+  std::atomic<std::uint64_t> stock_reject{0};
+  std::atomic<std::uint64_t> refault_hits{0};
+  std::atomic<std::uint64_t> refault_blocks{0};
+  std::atomic<std::uint64_t> refault_allow_old{0};
+  std::atomic<std::uint64_t> new_allocs{0};
+  std::atomic<std::uint64_t> warm_evicts{0};
+  std::atomic<std::uint64_t> cold_evicts{0};
+  std::atomic<std::uint64_t> bad_bounds{0};
 };
+
+inline void st_inc(std::atomic<std::uint64_t>& c) { c.fetch_add(1, std::memory_order_relaxed); }
 
 SRWLOCK g_lock = SRWLOCK_INIT;
 GhostEntry g_ghost[kSets][kWays]{};
@@ -115,28 +117,42 @@ GhostEntry* ghost_find(std::uint64_t pool, std::uint64_t key, std::uint32_t fram
   return nullptr;
 }
 
+void zero_stats() {
+  g_stats.checks.store(0, std::memory_order_relaxed);
+  g_stats.locked_allow.store(0, std::memory_order_relaxed);
+  g_stats.empty_allow.store(0, std::memory_order_relaxed);
+  g_stats.stock_reject.store(0, std::memory_order_relaxed);
+  g_stats.refault_hits.store(0, std::memory_order_relaxed);
+  g_stats.refault_blocks.store(0, std::memory_order_relaxed);
+  g_stats.refault_allow_old.store(0, std::memory_order_relaxed);
+  g_stats.new_allocs.store(0, std::memory_order_relaxed);
+  g_stats.warm_evicts.store(0, std::memory_order_relaxed);
+  g_stats.cold_evicts.store(0, std::memory_order_relaxed);
+  g_stats.bad_bounds.store(0, std::memory_order_relaxed);
+}
+
 void reset_state() {
   AcquireSRWLockExclusive(&g_lock);
   std::memset(g_ghost, 0, sizeof(g_ghost));
-  std::memset(&g_stats, 0, sizeof(g_stats));
+  zero_stats();
   ReleaseSRWLockExclusive(&g_lock);
 }
 
 std::uint32_t vt_refault_eval(const ue::FVtPhysicalSpaceView* phys_space, std::uint32_t frame,
                               std::uint32_t page_frame, std::uint32_t stock_threshold, std::uint64_t req_key) {
   const bool rec = g_stats_on.load(std::memory_order_relaxed);
-  if (rec) g_stats.checks++;
+  if (rec) st_inc(g_stats.checks);
 
   if (stock_threshold == 0) {
-    if (rec) g_stats.locked_allow++;
+    if (rec) st_inc(g_stats.locked_allow);
     return 0;
   }
   if (frame <= page_frame || (frame - page_frame) <= stock_threshold) {
-    if (rec) g_stats.stock_reject++;
+    if (rec) st_inc(g_stats.stock_reject);
     return stock_threshold;
   }
   if (!phys_space || static_cast<std::uint32_t>(req_key) == 0) {
-    if (rec) g_stats.bad_bounds++;
+    if (rec) st_inc(g_stats.bad_bounds);
     return stock_threshold;
   }
 
@@ -144,19 +160,19 @@ std::uint32_t vt_refault_eval(const ue::FVtPhysicalSpaceView* phys_space, std::u
   const std::uint64_t* pages = phys_space->pages_data;
   std::int32_t pages_num = phys_space->pages_num;
   if (!heap || !pages || pages_num <= 0 || static_cast<std::int32_t>(heap[0]) >= pages_num) {
-    if (rec) g_stats.bad_bounds++;
+    if (rec) st_inc(g_stats.bad_bounds);
     return stock_threshold;
   }
 
   std::uint64_t victim_key = pages[heap[0]];
   if (static_cast<std::uint32_t>(victim_key) == 0) {
-    if (rec) g_stats.empty_allow++;
+    if (rec) st_inc(g_stats.empty_allow);
     return stock_threshold;
   }
 
   std::uint32_t protect = g_protect_frames.load(std::memory_order_relaxed);
   if (protect <= stock_threshold) {
-    if (rec) g_stats.new_allocs++;
+    if (rec) st_inc(g_stats.new_allocs);
     return stock_threshold;
   }
   std::uint32_t window = g_ghost_window.load(std::memory_order_relaxed);
@@ -166,27 +182,27 @@ std::uint32_t vt_refault_eval(const ue::FVtPhysicalSpaceView* phys_space, std::u
   AcquireSRWLockExclusive(&g_lock);
   GhostEntry* hit = ghost_find(pool_id, req_key, frame, window);
   if (hit) {
-    if (rec) g_stats.refault_hits++;
+    if (rec) st_inc(g_stats.refault_hits);
     if (victim_age <= protect) {
       hit->evict_frame = frame;
-      if (rec) g_stats.refault_blocks++;
+      if (rec) st_inc(g_stats.refault_blocks);
       ReleaseSRWLockExclusive(&g_lock);
       std::uint32_t eff = protect;
       if (page_frame > UINT32_MAX - eff) eff = UINT32_MAX - page_frame;
       return eff;
     }
     hit->pool = 0;
-    if (rec) g_stats.refault_allow_old++;
+    if (rec) st_inc(g_stats.refault_allow_old);
     ReleaseSRWLockExclusive(&g_lock);
     return stock_threshold;
   }
 
-  if (rec) g_stats.new_allocs++;
+  if (rec) st_inc(g_stats.new_allocs);
   if (victim_age <= protect) {
     ghost_insert(pool_id, victim_key, frame, window);
-    if (rec) g_stats.warm_evicts++;
+    if (rec) st_inc(g_stats.warm_evicts);
   } else if (rec) {
-    g_stats.cold_evicts++;
+    st_inc(g_stats.cold_evicts);
   }
   ReleaseSRWLockExclusive(&g_lock);
   return stock_threshold;
@@ -257,7 +273,7 @@ void poll_config() {
   if (on != g_stats_on.load(std::memory_order_relaxed)) {
     if (on) {
       AcquireSRWLockExclusive(&g_lock);
-      std::memset(&g_stats, 0, sizeof(g_stats));
+      zero_stats();
       ReleaseSRWLockExclusive(&g_lock);
     }
     g_stats_on.store(on, std::memory_order_relaxed);
@@ -286,24 +302,21 @@ void report_stats(FILE* f) {
                g_protect_frames.load(std::memory_order_relaxed),
                g_ghost_window.load(std::memory_order_relaxed));
   if (!g_stats_on.load(std::memory_order_relaxed)) return;
-  AcquireSRWLockShared(&g_lock);
-  RefaultStats s = g_stats;
-  ReleaseSRWLockShared(&g_lock);
   std::fprintf(f,
                "Checks=%llu\nLockedAllow=%llu\nEmptyAllow=%llu\nStockReject=%llu\n"
                "RefaultHits=%llu\nRefaultBlocks=%llu\nRefaultAllowOld=%llu\n"
                "NewAllocs=%llu\nWarmEvicts=%llu\nColdEvicts=%llu\nBadBounds=%llu\n",
-               static_cast<unsigned long long>(s.checks),
-               static_cast<unsigned long long>(s.locked_allow),
-               static_cast<unsigned long long>(s.empty_allow),
-               static_cast<unsigned long long>(s.stock_reject),
-               static_cast<unsigned long long>(s.refault_hits),
-               static_cast<unsigned long long>(s.refault_blocks),
-               static_cast<unsigned long long>(s.refault_allow_old),
-               static_cast<unsigned long long>(s.new_allocs),
-               static_cast<unsigned long long>(s.warm_evicts),
-               static_cast<unsigned long long>(s.cold_evicts),
-               static_cast<unsigned long long>(s.bad_bounds));
+               static_cast<unsigned long long>(g_stats.checks.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.locked_allow.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.empty_allow.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.stock_reject.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.refault_hits.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.refault_blocks.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.refault_allow_old.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.new_allocs.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.warm_evicts.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.cold_evicts.load(std::memory_order_relaxed)),
+               static_cast<unsigned long long>(g_stats.bad_bounds.load(std::memory_order_relaxed)));
 }
 
 Patch g_patch{
@@ -311,12 +324,12 @@ Patch g_patch{
         .key = "VTRefaultGuard",
         .subsystem = "VirtualTexture",
         .summary = "Adaptive refault-guarded VT page eviction to stop standing VT pool thrashing",
-        .section = IniSection::Optional,
-        .fidelity = Fidelity::Tradeoff,
+        .section = IniSection::General,
+        .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_auto_on = true,
     },
     set_enabled,
     poll_config,

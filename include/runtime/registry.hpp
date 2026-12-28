@@ -60,6 +60,7 @@ struct Patch {
   void (*poll_config)() = nullptr;
   void (*report_stats)(FILE* out) = nullptr;
   bool active = false;
+  bool draining = false;
   int last_asked = 0;  // 0 = never, 1 = off, 2 = on
 };
 

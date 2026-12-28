@@ -3,6 +3,7 @@
 // Placed in [Optional] (default off), matching the verified default profile.
 
 #include "engine/core.hpp"
+#include "runtime/build_profile.hpp"
 #include "runtime/config.hpp"
 #include "runtime/log.hpp"
 #include "runtime/patch.hpp"
@@ -138,6 +139,15 @@ bool prepare() {
     return false;
   }
 
+  // Verify the original call targets the native memcpy IAT thunk (rejects pre-existing foreign hooks).
+  std::uintptr_t memcpy_thunk = rel32_target(disp);
+  if (!in_text(memcpy_thunk) || !match_bytes(memcpy_thunk, "FF 25 ?? ?? ?? ??") ||
+      !in_rdata(rel32_target(memcpy_thunk + 2))) {
+    log_msg(kTag, "memcpy call target %p is not the native IAT thunk (possible foreign hook)",
+            reinterpret_cast<void*>(memcpy_thunk));
+    return false;
+  }
+
   // Callers allocate >= 0x38 bytes of outgoing arg space (caller passes up to 10 args to UpdateRefToLocal).
   // After `call stub`, caller's stack slots shift by +8 bytes.
   // GOG: dyn=rdi, rd=[rsp+0x78], ex=[rsp+0x90] -> write to [rsp+0x28] and [rsp+0x30]
@@ -200,12 +210,12 @@ Patch g_patch{
         .key = "SkinCSCopyRequired",
         .subsystem = "Animation",
         .summary = "Copy only LOD-required component-space bone transforms in GPUSkin dynamic data",
-        .section = IniSection::Optional,
+        .section = IniSection::General,
         .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_auto_on = true,
     },
     set_enabled,
     poll_config,

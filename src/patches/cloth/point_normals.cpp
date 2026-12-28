@@ -97,7 +97,9 @@ bool validate_elements_bounds(const std::int32_t* elements, std::int32_t num_tri
   return true;
 }
 
-__attribute__((target("avx,fma")))
+// Disable implicit FP contraction so vertex squared-length uses separate mul+add matching
+// stock AVX2 ISPC (0x43DFB7/C6/CB), while explicit _mm_fmadd/_mm_fmsub intrinsics emit exact FMAs.
+__attribute__((target("avx,fma"), optimize("fp-contract=off")))
 void compute_point_normals_fused_fma(float* out_normals, const float* points,
                                      const std::int32_t* elements, std::int32_t num_tris,
                                      std::int32_t num_indices) {
@@ -330,7 +332,7 @@ bool self_test() {
     return false;
   }
 
-  // Exact Y^2 -> X^2 -> Z^2 FMA order test on asymmetric triangle
+  // Exact Y^2 -> X^2 -> Z^2 FMA order test on asymmetric triangle (scalar tail)
   float apts[9] = {0.0f, 0.0f, 0.0f, -6.7f, 0.0f, 1.0f, -0.1f, 1.0f, 0.0f};
   compute_point_normals_fused_fma(out, apts, tri, 1, 3);
   std::uint32_t ux = 0, uy = 0, uz = 0;
@@ -338,6 +340,22 @@ bool self_test() {
   std::memcpy(&uy, &out[1], 4);
   std::memcpy(&uz, &out[2], 4);
   if (ux != 0x3e17251bu || uy != 0x3c71d4f8u || uz != 0x3f7d2af3u) return false;
+
+  // 4-triangle, 6-vertex mesh exercising BOTH the 4-wide triangle AND 4-wide vertex vector loops
+  float vpts[18] = {
+      0.0f, 0.0f, 0.0f,   -6.7f, 0.0f, 1.0f,   -0.1f, 1.0f, 0.0f, // asymmetric tri 0
+      0.0f, 0.0f, 0.0f,    1.1f, 1.1f, 0.0f,    2.2f, 2.2f, 0.0f  // collinear tri 1
+  };
+  std::int32_t vtris[12] = {0, 1, 2, 3, 4, 5, 0, 0, 0, 0, 0, 0};
+  float vout[18]{};
+  compute_point_normals_fused_fma(vout, vpts, vtris, 4, 6);
+  std::memcpy(&ux, &vout[3], 4);  // vertex 1 (only in asymmetric tri 0 -> 4-wide vertex lane 1!)
+  std::memcpy(&uy, &vout[4], 4);
+  std::memcpy(&uz, &vout[5], 4);
+  if (ux != 0x3e17251bu || uy != 0x3c71d4f8u || uz != 0x3f7d2af3u) return false;
+  if (std::fabs(vout[9]) > 1e-6f || std::fabs(vout[10]) > 1e-6f || std::fabs(std::fabs(vout[11]) - 1.0f) > 1e-6f) {
+    return false;
+  }
 
   float zpts[9]{};
   compute_point_normals_fused_fma(out, zpts, tri, 1, 3);
