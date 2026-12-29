@@ -20,4 +20,13 @@ bool transform_scene_culling_bounds(std::span<const std::uint8_t> dxbc_in, const
 bool transform_nanite_wpo_loop_lds(std::span<const std::uint8_t> dxbc_in, const PsvQuickInfo& psv,
                                    std::vector<std::uint8_t>& dxbc_out);
 
+// Lumen GDF 6-tap central-difference normal lookup hoisting + all-valid fast path.
+bool transform_lumen_gdf_normal_hoist(std::span<const std::uint8_t> dxbc_in,
+                                      const PsvQuickInfo& psv,
+                                      std::vector<std::uint8_t>& dxbc_out);
+
+// Lumen tracing cross-block local array alloca -> SSA select scalarizer (eliminates GPU LMEM).
+bool transform_alloca_scalarize(std::span<const std::uint8_t> dxbc_in, const PsvQuickInfo& psv,
+                                std::vector<std::uint8_t>& dxbc_out);
+
 } // namespace ep::dxil

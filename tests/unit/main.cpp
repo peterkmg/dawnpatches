@@ -22,6 +22,7 @@ void register_builtin_patches();
 namespace patches {
 int run_gc_reference_batch_for_test(ue::FGCReferenceBatchContextRaw* ctx,
                                     void (*process_cb)(ue::FGCReferenceBatchContextRaw*));
+void run_nanite_nt_copy_for_test(std::uint8_t* dst, const std::uint8_t* src, std::size_t n);
 }
 } // namespace ep
 
@@ -563,7 +564,104 @@ void test_dxbc_dxil_codec() {
     }
     check(saw_gv && gv_ok, "GLOBALVAR record has >= 6 operands (Microsoft BitcodeReader.cpp:3290)");
     check(saw_loop && loop_ok, "llvm.loop distinct node has exactly 2 operands (DxilValidation.cpp:3025)");
+
+    // Verify kFcCmp2 preserves optional fast-math flags operand across serialize/parse roundtrip
+    std::uint32_t void_ty = ir.find_void_ty();
+    if (void_ty == ep::dxil::kInvalidId) {
+      void_ty = static_cast<std::uint32_t>(ir.types.size());
+      ir.types.push_back(ep::dxil::IrType{.kind = ep::dxil::kTyVoid});
+    }
+    std::uint32_t fn_ty = ir.get_or_add_func_ty(void_ty, {});
+    std::uint32_t fn_ptr_ty = ir.get_or_add_ptr_ty(fn_ty, 0);
+    ep::dxil::IrFuncDecl fn{};
+    fn.val_id = ir.alloc_val(fn_ptr_ty, ep::dxil::ValKind::Function);
+    fn.func_ty = fn_ty;
+    fn.ptr_ty = fn_ptr_ty;
+    fn.is_proto = false;
+    fn.name = "main";
+    fn.raw_ops = {fn_ty, 0, 0, 0, 0, 0, 0, 0};
+    ir.funcs.push_back(fn);
+
+    ep::dxil::IrFunctionBody fb{};
+    fb.func_val_id = fn.val_id;
+    ep::dxil::IrBlock b0{};
+    b0.id = 0;
+    std::uint32_t cf0 = ir.get_or_add_const_f32_bits(0x3f800000u);
+    std::uint32_t cf1 = ir.get_or_add_const_f32_bits(0x40000000u);
+    ep::dxil::IrInst cmp_fmf{};
+    cmp_fmf.code = ep::dxil::kFcCmp2;
+    cmp_fmf.type_id = ir.get_or_add_int_ty(1);
+    cmp_fmf.val_id = ir.alloc_val(cmp_fmf.type_id, ep::dxil::ValKind::Instruction);
+    cmp_fmf.val_ops = {cf0, cf1};
+    cmp_fmf.imm_ops = {1u, 31u}; // FCMP_OEQ + fast-math flags
+    b0.insts.push_back(cmp_fmf);
+    ep::dxil::IrInst ret_i{};
+    ret_i.code = ep::dxil::kFcRet;
+    b0.insts.push_back(ret_i);
+    fb.blocks.push_back(std::move(b0));
+    fb.next_bb_id = 1;
+    ir.bodies.push_back(std::move(fb));
+
+    std::vector<ep::dxil::BcNode> fmf_bc_nodes;
+    std::vector<std::uint8_t> fmf_bc;
+    std::vector<ep::dxil::BcNode> fmf_roots;
+    ep::dxil::DxilModule ir2;
+    check(ir.serialize_to_bc(fmf_bc_nodes) && ep::dxil::encode_bitcode(fmf_bc_nodes, fmf_bc) &&
+              ep::dxil::decode_bitcode(fmf_bc, fmf_roots) && ir2.parse_from_bc(fmf_roots),
+          "roundtrip DxilModule with kFcCmp2 fast-math flags");
+    bool saw_fmf = false;
+    if (!ir2.bodies.empty() && !ir2.bodies[0].blocks.empty()) {
+      for (const auto& inst : ir2.bodies[0].blocks[0].insts) {
+        if (inst.code == ep::dxil::kFcCmp2 && inst.imm_ops.size() == 2 && inst.imm_ops[0] == 1u &&
+            inst.imm_ops[1] == 31u) {
+          saw_fmf = true;
+        }
+      }
+    }
+    check(saw_fmf, "kFcCmp2 optional fast-math flags preserved across roundtrip");
   }
+}
+
+void test_nanite_nt_copy_differential() {
+  constexpr std::size_t kGuard = 64;
+  std::vector<std::uint8_t> src(131072 + 128);
+  std::vector<std::uint8_t> dst(131072 + 256);
+  for (std::size_t i = 0; i < src.size(); ++i) {
+    src[i] = static_cast<std::uint8_t>((i * 131u + 17u) & 0xFFu);
+  }
+  bool ok = true;
+  // Exhaustively verify all 64 destination alignments x sizes 0..511
+  for (std::size_t align = 0; align < 64 && ok; ++align) {
+    for (std::size_t sz = 0; sz <= 511 && ok; ++sz) {
+      std::memset(dst.data(), 0xA5, kGuard + align + sz + kGuard);
+      std::uint8_t* d = dst.data() + kGuard + align;
+      const std::uint8_t* s = src.data() + ((align * 7u) & 63u);
+      ep::patches::run_nanite_nt_copy_for_test(d, s, sz);
+      if (sz > 0 && std::memcmp(d, s, sz) != 0) ok = false;
+      for (std::size_t g = 0; g < kGuard + align; ++g) {
+        if (dst[g] != 0xA5) ok = false;
+      }
+      for (std::size_t g = 0; g < kGuard; ++g) {
+        if (d[sz + g] != 0xA5) ok = false;
+      }
+    }
+  }
+  // Verify large 128 KiB unaligned payload
+  for (std::size_t align : {0uz, 4uz, 19uz, 63uz}) {
+    std::size_t sz = 131072;
+    std::memset(dst.data(), 0x5A, kGuard + align + sz + kGuard);
+    std::uint8_t* d = dst.data() + kGuard + align;
+    const std::uint8_t* s = src.data() + 13;
+    ep::patches::run_nanite_nt_copy_for_test(d, s, sz);
+    if (std::memcmp(d, s, sz) != 0) ok = false;
+    for (std::size_t g = 0; g < kGuard + align; ++g) {
+      if (dst[g] != 0x5A) ok = false;
+    }
+    for (std::size_t g = 0; g < kGuard; ++g) {
+      if (d[sz + g] != 0x5A) ok = false;
+    }
+  }
+  check(ok, "NaniteUploadTwoWorkerNT SSE2 NT copy exact across 64 alignments x 0..511 + 128 KiB");
 }
 
 void test_platform_and_registry() {
@@ -577,7 +675,7 @@ void test_platform_and_registry() {
   check(ep::is_patch_eligible(wine_only) == plat.is_wine, "WineOnly eligibility matches runtime");
 
   ep::register_builtin_patches();
-  check(ep::patch_count() == 46, "all 46 patches registered");
+  check(ep::patch_count() == 50, "all 50 patches registered");
   std::size_t n_gen = 0, n_opt = 0, n_plat = 0;
   for (std::size_t i = 0; i < ep::patch_count(); ++i) {
     const auto* p = ep::patch_at(i);
@@ -588,7 +686,7 @@ void test_platform_and_registry() {
   }
   std::printf("Registry sections: General=%zu Optional=%zu Platform=%zu (total=%zu)\n",
               n_gen, n_opt, n_plat, ep::patch_count());
-  check(n_gen + n_opt + n_plat == 46, "every patch assigned to General/Optional/Platform");
+  check(n_gen + n_opt + n_plat == 50, "every patch assigned to General/Optional/Platform");
 }
 } // namespace
 
@@ -600,6 +698,7 @@ int main() {
   test_chaos_slab_differential();
   test_allowlist_integrity();
   test_dxbc_dxil_codec();
+  test_nanite_nt_copy_differential();
   test_platform_and_registry();
   if (g_fails == 0) {
     std::printf("PASS: all unit & differential tests succeeded\n");

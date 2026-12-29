@@ -6,6 +6,7 @@ void register_alloc_info_key();
 void register_compute_pso_cache();
 void register_scatter_upload_keep_cap();
 void register_d3d12_pool_retention();
+void register_d3d12_large_upload_l0();
 void register_srv_residency_dedup();
 void register_list_timestamps();
 void register_gdf_pending_defer();
@@ -21,6 +22,7 @@ void register_gc_mark_atomic();
   void register_nanite_current_hzb_cull();
   void register_nanite_raster_batch();
   void register_nanite_visible_bins();
+  void register_nanite_upload_two_worker_nt();
   void register_dfshadow_single_pass();
   void register_pso_first_stamp();
   // Wave 3: VirtualTexture + Streaming + Platform/Wine
@@ -52,6 +54,8 @@ void register_gc_mark_atomic();
   void register_shader_scene_culling_bounds();
   void register_shader_lumen_pow2_div();
   void register_shader_nanite_wpo_loop_lds();
+  void register_shader_lumen_gdf_normal_hoist();
+  void register_shader_alloca_scalarize();
 } // namespace ep::patches
 
 namespace ep {
@@ -63,6 +67,7 @@ void register_builtin_patches() {
   register_compute_pso_cache();
   register_scatter_upload_keep_cap();
   register_d3d12_pool_retention();
+  register_d3d12_large_upload_l0();
   register_srv_residency_dedup();
   register_list_timestamps();
   register_gdf_pending_defer();
@@ -78,6 +83,7 @@ void register_builtin_patches() {
   register_nanite_current_hzb_cull();
   register_nanite_raster_batch();
   register_nanite_visible_bins();
+  register_nanite_upload_two_worker_nt();
   register_dfshadow_single_pass();
   register_pso_first_stamp();
   // Wave 3: VirtualTexture + Streaming + Platform/Wine
@@ -109,6 +115,8 @@ void register_builtin_patches() {
   register_shader_scene_culling_bounds();
   register_shader_lumen_pow2_div();
   register_shader_nanite_wpo_loop_lds();
+  register_shader_lumen_gdf_normal_hoist();
+  register_shader_alloca_scalarize();
 }
 
 } // namespace ep

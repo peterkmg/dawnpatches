@@ -1129,6 +1129,9 @@ bool DxilModule::parse_from_bc(const std::vector<BcNode>& top_blocks) {
           if (idx >= r.ops.size()) return false;
           inst.val_ops = {lhs, rhs};
           inst.imm_ops = {r.ops[idx++]};
+          if (idx < r.ops.size()) {
+            inst.imm_ops.push_back(r.ops[idx++]); // optional fast-math flags on kFcCmp2
+          }
           res_ty = get_or_add_int_ty(1);
           if (lhs_ty < types.size() && types[lhs_ty].kind == kTyVector) {
             // Vector icmp/fcmp
@@ -1695,6 +1698,7 @@ bool DxilModule::serialize_to_bc(std::vector<BcNode>& out_blocks) const {
             if (!push_val(ops, inst.val_ops[0], true)) return false;
             if (!push_val(ops, inst.val_ops[1], false)) return false;
             ops.push_back(inst.imm_ops[0]);
+            if (inst.imm_ops.size() > 1) ops.push_back(inst.imm_ops[1]);
             break;
           case kFcPhi:
             ops.push_back(inst.imm_ops[0]); // type

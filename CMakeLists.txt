@@ -42,6 +42,7 @@ set(EP_PATCH_SOURCES
   src/patches/d3d12/compute_pso_cache.cpp
   src/patches/d3d12/scatter_upload_keep_cap.cpp
   src/patches/d3d12/pool_retention.cpp
+  src/patches/d3d12/large_upload_sysram.cpp
   src/patches/d3d12/srv_residency_dedup.cpp
   src/patches/d3d12/list_timestamps.cpp
   src/patches/gdf/pending_defer.cpp
@@ -56,6 +57,7 @@ set(EP_PATCH_SOURCES
   src/patches/nanite/current_hzb_cull.cpp
   src/patches/nanite/raster_batch.cpp
   src/patches/nanite/visible_bins.cpp
+  src/patches/nanite/upload_two_worker_nt.cpp
   src/patches/d3d12/dfshadow_single_pass.cpp
   src/patches/d3d12/pso_first_stamp.cpp
   src/patches/vt/direct_update2d.cpp
@@ -84,6 +86,8 @@ set(EP_PATCH_SOURCES
   src/patches/shaders/scene_culling_bounds.cpp
   src/patches/shaders/lumen_pow2_div.cpp
   src/patches/shaders/nanite_wpo_loop_lds.cpp
+  src/patches/shaders/lumen_gdf_normal_hoist.cpp
+  src/patches/shaders/alloca_scalarize.cpp
 )
 
 add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})
