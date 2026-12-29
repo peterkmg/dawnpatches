@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace ep {
@@ -738,9 +739,54 @@ void test_patch_switches() {
   ep::init_config(nullptr);
   DeleteFileA(path);
 }
+
+void test_packaged_plugin(const char* path) {
+  // Keep the smoke test log beside the staged plugin, away from the game's log.
+  std::string log(path);
+  if (!log.ends_with(".asi")) {
+    check(false, "expected a staged .asi file");
+    return;
+  }
+  log.replace(log.size() - 4, 4, ".log");
+  SetEnvironmentVariableA("LOCALAPPDATA", nullptr);
+  HMODULE plugin = LoadLibraryA(path);
+  if (!plugin) {
+    std::fprintf(stderr, "LoadLibraryA(%s) failed with error %lu\n", path, GetLastError());
+    check(false, "load stripped plugin");
+    return;
+  }
+  auto init = reinterpret_cast<void (*)()>(GetProcAddress(plugin, "InitializeASI"));
+  check(init != nullptr, "InitializeASI export");
+  if (!init) return;
+  init();
+
+  // This executable is an unsupported host. The bootstrap thread can win the
+  // initialization race, so give it time to finish writing the log.
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    if (FILE* f = std::fopen(log.c_str(), "r")) {
+      char line[1024];
+      bool skipped = false;
+      while (std::fgets(line, sizeof(line), f)) {
+        if (std::strstr(line, "unsupported executable build") &&
+            std::strstr(line, "no patches applied")) skipped = true;
+      }
+      std::fclose(f);
+      if (skipped) {
+        std::puts("PASS: packaged plugin loaded and skipped the unsupported host");
+        return;
+      }
+    }
+    Sleep(20);
+  }
+  check(false, "plugin rejected unsupported host");
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 2) {
+    std::fprintf(stderr, "usage: unit_tests [path-to-EnginePatches.asi]\n");
+    return 2;
+  }
   ep::detect_platform();
   test_pattern_parser();
   test_patch_transactions();
@@ -756,6 +802,7 @@ int main() {
   check(ep::patches::test_fast_memcpy_erms(), "SSE2, rep movsb and non-temporal copies with overlap");
   test_platform_and_registry();
   test_patch_switches();
+  if (argc == 2) test_packaged_plugin(argv[1]);
   if (g_fails == 0) {
     std::printf("PASS: all unit & differential tests succeeded\n");
     return 0;

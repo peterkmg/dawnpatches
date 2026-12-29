@@ -24,7 +24,9 @@ Edit `EnginePatches.ini` to turn [individual patches](docs/patches.md) on or off
 
 ## Build
 
-On Linux with CMake 3.25+, Ninja and x64 MinGW-w64 GCC 14+, run
-`./packaging/build_release.sh` to create the ZIP in `dist/`.
+On Linux, run `bash packaging/build_release.sh` with CMake 3.25+, Ninja and
+the x64 MinGW-w64 GCC cross-compiler (GCC 16, POSIX threads). The ZIP lands
+in `dist/`. The script runs the tests under Wine when available. CI tests
+the packaged plugin on Windows before publishing it.
 
 [MIT license](LICENSE)

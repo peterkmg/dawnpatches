@@ -3,7 +3,7 @@
   "configurePresets": [
     {
       "name": "mingw-release",
-      "displayName": "MinGW-w64 x64 Release (Linux cross-compile)",
+      "displayName": "MinGW-w64 GCC x64 Release",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/mingw-release",
       "toolchainFile": "${sourceDir}/cmake/mingw-w64-x86_64.cmake",
@@ -11,20 +11,9 @@
         "CMAKE_BUILD_TYPE": "Release",
         "EP_BUILD_TESTS": "ON"
       }
-    },
-    {
-      "name": "msvc-release",
-      "displayName": "MSVC x64 Release (Windows native)",
-      "generator": "Ninja",
-      "binaryDir": "${sourceDir}/build/msvc-release",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "EP_BUILD_TESTS": "ON"
-      }
     }
   ],
   "buildPresets": [
-    { "name": "mingw-release", "configurePreset": "mingw-release" },
-    { "name": "msvc-release", "configurePreset": "msvc-release" }
+    { "name": "mingw-release", "configurePreset": "mingw-release" }
   ]
 }

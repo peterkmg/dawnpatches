@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags: ['**']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event.deleted == false
+    runs-on: ubuntu-24.04
+    container: debian:forky-slim
+    timeout-minutes: 20
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Install MinGW-w64 GCC 16
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git cmake ninja-build \
+            'g++-mingw-w64-x86-64-posix=16.*'
+          dpkg-query -W g++-mingw-w64-x86-64-posix
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build the release ZIP and Windows tests
+        run: |
+          bash packaging/build_release.sh
+          cp build/mingw-release/unit_tests.exe dist/
+
+      - name: Save release ZIP and test executable
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: |
+            dist/DawnwalkerEnginePatches-v*.zip
+            dist/unit_tests.exe
+          if-no-files-found: error
+
+  windows:
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Run unit and differential tests and load the packaged ASI
+        shell: pwsh
+        run: |
+          $zip = Get-Item DawnwalkerEnginePatches-v*.zip
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath package
+          $asi = Get-Item package/Binaries/Win64/plugins/EnginePatches.asi
+          ./unit_tests.exe $asi.FullName
+
+  publish:
+    needs: [build, windows]
+    runs-on: windows-2025
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download the tested ZIP without repacking
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact-id }}
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Check release contents and record SHA-256 hashes
+        shell: bash
+        run: |
+          python -I - <<'PY'
+          import hashlib
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          (archive,) = Path.cwd().glob("DawnwalkerEnginePatches-v*.zip")
+          plugin = "Binaries/Win64/plugins/EnginePatches.asi"
+          config = "Binaries/Win64/plugins/EnginePatches.ini"
+          with ZipFile(archive) as package:
+              if sorted(package.namelist()) != [plugin, config] or package.testzip():
+                  raise SystemExit("Unexpected release ZIP contents or CRC failure")
+              asi_hash = hashlib.sha256(package.read(plugin)).hexdigest()
+          zip_hash = hashlib.sha256(archive.read_bytes()).hexdigest()
+          Path("release.md").write_text(
+              f"## SHA-256\n\n```text\n{zip_hash}  {archive.name}\n{asi_hash}  EnginePatches.asi\n```\n",
+              encoding="utf-8",
+          )
+          PY
+          cat release.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish and verify the release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          files=(DawnwalkerEnginePatches-v*.zip)
+          zip="${files[0]}"
+          gh release create --verify-tag --title "$GITHUB_REF_NAME" --notes-file release.md -- "$GITHUB_REF_NAME" "$zip"
+          gh release download --pattern "$zip" --dir verified -- "$GITHUB_REF_NAME"
+          cmp "$zip" "verified/$zip"
