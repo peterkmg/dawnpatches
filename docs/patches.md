@@ -283,7 +283,9 @@ modified the word.
 Tracing a large graph of live objects can take up a single frame. This enables
 Unreal's incremental traversal with a target budget of 1.5 ms per slice. The
 game's object pointer write barriers track references changed between slices.
-Other stages of garbage collection can still pause the game.
+It also excludes garbage-marked worlds from the post-collection `CleanupActors`
+scan so unloaded sublevels are not kept alive while marking is suspended. Other
+stages of garbage collection can still pause the game.
 
 #### GCAssetClusters
 

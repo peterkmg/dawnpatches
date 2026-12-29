@@ -118,10 +118,34 @@ int main(int argc, char** argv) {
       continue;
     }
     if (r1 > 0) {
+      const bool incremental = std::strcmp(p->meta.key, "GCIncrementalReachability") == 0;
+      const bool gog = img.build == ep::BuildId::Gog_1_2_1;
+      const auto* cleanup = base + (gog ? 0x1422E0E : 0x1ACDAB4);
+      if (incremental && std::memcmp(cleanup, "\x41\xB9\x10\x00\x00\x40", 6) != 0) {
+        std::fprintf(stderr, "FAIL: cleanup does not exclude garbage worlds\n");
+        ++failures;
+      }
       int r0 = p->set(false);
       if (r0 != 0) {
         std::fprintf(stderr, "FAIL: individual restore failed for %s (returned %d)\n", p->meta.key, r0);
         ++failures;
+      }
+      if (incremental) {
+        // Force the last write to fail after the iterator and second branch were patched.
+        auto& branch = base[gog ? 0x1421F8B : 0x1ACCEBF];
+        auto* allow = base + (gog ? 0xA47050C : 0xA4F058C);
+        auto* limit = base + (gog ? 0xA0C6604 : 0xA146624);
+        std::uint8_t globals[8];
+        std::memcpy(globals, allow, 4);
+        std::memcpy(globals + 4, limit, 4);
+        branch ^= 1;
+        int retry = p->set(true);
+        branch ^= 1;
+        if (retry != 0 || std::memcmp(cleanup, "\x41\xB9\x10\x00\x00\x00", 6) != 0 ||
+            std::memcmp(allow, globals, 4) != 0 || std::memcmp(limit, globals + 4, 4) != 0) {
+          std::fprintf(stderr, "FAIL: incomplete incremental reachability rollback\n");
+          ++failures;
+        }
       }
       if (std::memcmp(orig_text.data(), reinterpret_cast<const void*>(img.text.base), img.text.size) != 0) {
         std::fprintf(stderr, "FAIL: .text mismatch after restoring %s\n", p->meta.key);
