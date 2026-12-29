@@ -376,7 +376,7 @@ Patch g_patch{
         .platform = PlatformScope::WineOnly,
         .gpu = GpuScope::Any,
         .cpu_req = {.erms = true},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

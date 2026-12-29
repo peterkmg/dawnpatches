@@ -658,7 +658,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {.sse41 = true, .aes = true, .avx2 = true},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

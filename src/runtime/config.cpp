@@ -45,7 +45,7 @@ std::uint32_t config_hash() {
   return h;
 }
 
-ToggleValue config_toggle(const char* section, const char* key, ToggleValue fallback) {
+bool config_toggle(const char* section, const char* key, bool fallback) {
   if (g_ini_path[0] == '\0') return fallback;
   char buf[64]{};
   DWORD n = GetPrivateProfileStringA(section, key, "", buf, static_cast<DWORD>(sizeof(buf)), g_ini_path);
@@ -59,9 +59,8 @@ ToggleValue config_toggle(const char* section, const char* key, ToggleValue fall
   *end = '\0';
   if (*s == '\0') return fallback;
 
-  if (eq_ci(s, "auto")) return ToggleValue::Auto;
-  if (eq_ci(s, "1") || eq_ci(s, "true") || eq_ci(s, "on") || eq_ci(s, "yes")) return ToggleValue::On;
-  if (eq_ci(s, "0") || eq_ci(s, "false") || eq_ci(s, "off") || eq_ci(s, "no")) return ToggleValue::Off;
+  if (eq_ci(s, "1") || eq_ci(s, "true") || eq_ci(s, "on") || eq_ci(s, "yes")) return true;
+  if (eq_ci(s, "0") || eq_ci(s, "false") || eq_ci(s, "off") || eq_ci(s, "no")) return false;
   return fallback;
 }
 

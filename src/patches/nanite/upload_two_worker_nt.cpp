@@ -1,9 +1,6 @@
 // NaniteUploadTwoWorkerNT:
-// Nanite::FStreamingManager::InstallReadyPages copies up to 500 streamed pages (50-62 MiB) per
-// frame from PendingPageStagingMemory into the mapped Nanite.PageUploadBuffer via a 500-way
-// ParallelFor(CopyPageTask). On an 8-core CPU this saturates 7 of 8 worker threads (~65 worker-ms
-// per burst, starving GameThread TG0 to 6-11 ms), runs scalar/rep-movsb writes across 7 threads
-// contending on write-combining fill buffers, and issues up to 500 per-page sfence barriers.
+// A task per page in InstallReadyPages can occupy the worker pool with copies
+// that compete for write-combining buffers and fence each page separately.
 //
 // This patch atomically redirects only InstallReadyPages's ParallelFor call site (aligned 8-byte
 // CAS on both GOG 1.2.1 and Steam 1.2.1) to a byte-balanced 2-worker SSE2 non-temporal streaming
@@ -14,9 +11,6 @@
 //     worker range
 //   - Preserves the exact native FBulkDataBatchReadRequest release on every task (including
 //     skipped tasks with null dst)
-// Paired with D3D12LargeUploadL0 (>8 MiB L0 WC staging), cuts 55-60 MiB burst copy time from
-// ~9.8 ms across 7 cores (~5.6 GB/s) to ~3 ms across 2 cores (~19 GB/s), freeing 5 CPU cores.
-// 100% lossless (bit-identical destination bytes and identical request releases).
 
 #include "runtime/build_profile.hpp"
 #include "runtime/log.hpp"
@@ -374,7 +368,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     nullptr,

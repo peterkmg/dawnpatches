@@ -43,14 +43,19 @@ Patch* find_patch(const char* key) {
   return nullptr;
 }
 
-bool is_patch_eligible(const PatchMeta& meta, const char** reason_out) {
-  const auto& p = platform();
+bool should_enable_patch(const PatchMeta& meta, const PlatformInfo& p, const char** reason_out) {
+  if (reason_out) *reason_out = nullptr;
+  if (!config_toggle(section_name(meta.section), meta.key, meta.default_on)) return false;
   if (meta.platform == PlatformScope::WineOnly && !p.is_wine) {
     if (reason_out) *reason_out = "Wine/Proton only";
     return false;
   }
   if (meta.platform == PlatformScope::WindowsOnly && p.is_wine) {
     if (reason_out) *reason_out = "native Windows only";
+    return false;
+  }
+  if (meta.gpu == GpuScope::NvidiaOnly && p.gpu_vendor != GpuVendor::Nvidia) {
+    if (reason_out) *reason_out = "requires NVIDIA GPU";
     return false;
   }
   if (meta.cpu_req.sse41 && !p.cpu.sse41) {
@@ -85,7 +90,7 @@ bool is_patch_eligible(const PatchMeta& meta, const char** reason_out) {
 }
 
 void apply_all_patches() {
-  bool master_enabled = config_toggle("General", "Enabled", ToggleValue::On) != ToggleValue::Off;
+  const bool master_enabled = config_toggle("General", "Enabled", true);
   const auto& plat = platform();
 
   for (std::size_t i = 0; i < g_patch_count; ++i) {
@@ -93,23 +98,10 @@ void apply_all_patches() {
     if (p->poll_config) p->poll_config();
 
     const char* reason = nullptr;
-    bool eligible = is_patch_eligible(p->meta, &reason);
-    bool want = false;
-
-    if (master_enabled && eligible) {
-      ToggleValue def = p->meta.default_auto_on ? ToggleValue::Auto : ToggleValue::Off;
-      ToggleValue cfg = config_toggle(section_name(p->meta.section), p->meta.key, def);
-      if (cfg == ToggleValue::On) {
-        want = true;
-      } else if (cfg == ToggleValue::Auto) {
-        if (p->meta.gpu == GpuScope::NvidiaVerified) {
-          want = (plat.gpu_vendor == GpuVendor::Nvidia);
-        } else {
-          want = p->meta.default_auto_on;
-        }
-      }
-    } else if (!eligible && p->last_asked == 0) {
-      log_verbose(p->meta.key, "skipped (%s)", reason ? reason : "ineligible");
+    const bool want = master_enabled && should_enable_patch(p->meta, plat, &reason);
+    if (reason && !p->active && p->last_asked == 0) {
+      log_verbose(p->meta.key, "skipped (%s)", reason);
+      p->last_asked = 1;
     }
 
     int ask_code = want ? 2 : 1;

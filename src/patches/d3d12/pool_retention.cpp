@@ -14,11 +14,11 @@ constexpr const char* kTag = "D3D12PoolRetention";
 
 // Budget-capped idle retention tuning for the three Nanite/buffer upload pools:
 //   - UploadBigBlock (upload staging pools): call-redirected wrapper around CleanUpAllocations
-//     that retains empty pools up to 7200 frames (~90s at 80 FPS) ONLY while total retained
+//     that retains empty pools up to 7200 frames only while total retained
 //     empty pool bytes <= 192 MiB, falling back immediately to stock 20 frames above budget
 //     and never modifying frame_lag == 0 teardown calls.
-//   - DefaultBufPool (VRAM buffer pools):      20 -> 120 frames (~1.5s at 80 FPS), 1-byte CAS.
-//   - FRDGBufferPool (RDG pooled buffers):     30 -> 120 frames (~1.5s at 80 FPS), 1-byte CAS.
+//   - DefaultBufPool (VRAM buffer pools):      20 -> 120 frames, 1-byte CAS.
+//   - FRDGBufferPool (RDG pooled buffers):     30 -> 120 frames, 1-byte CAS.
 // Texture pools (TexAlloc) and FastAllocator remain at stock retention.
 constexpr std::uint64_t kUploadBudgetBytes = 192ULL * 1024ULL * 1024ULL;
 constexpr std::uint64_t kUploadExtendedFrames = 7200ULL;
@@ -263,7 +263,7 @@ Patch g_d3d12_pool_retention_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {.cmpxchg16b = true},
-        .default_auto_on = false,
+        .default_on = false,
     },
     set_d3d12_pool_retention,
     poll_pool_retention,

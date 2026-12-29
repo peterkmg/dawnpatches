@@ -78,7 +78,7 @@ void run_initialization() {
 
   const auto& img = ep::target_image();
   ep::log_msg("core",
-              "Dawnwalker Engine Patches 0.1.0 | build=%s (ts=%08x size=%08x) | os=%s%s | cpu=%ucores ram=%llu/%lluMiB avx2=%d fma=%d aes=%d erms=%d | gpu=%s (%s) | ini=%s",
+              "Dawnwalker Engine Patches " EP_VERSION " | build=%s (ts=%08x size=%08x) | os=%s%s | cpu=%ucores ram=%llu/%lluMiB avx2=%d fma=%d aes=%d erms=%d | gpu=%s (%s) | ini=%s",
               ep::build_name(img.build), img.timestamp, img.size_of_image,
               plat.is_wine ? "Wine " : "Windows", plat.is_wine ? plat.wine_version : "",
               plat.logical_cores,
@@ -98,7 +98,7 @@ void run_initialization() {
   std::uint32_t h = ep::config_hash();
   ep::apply_all_patches();
 
-  bool live_reload = ep::config_toggle("Diagnostics", "LiveReload", ep::ToggleValue::Off) == ep::ToggleValue::On;
+  bool live_reload = ep::config_toggle("Diagnostics", "LiveReload", false);
   if (live_reload) {
     ep::write_state_file(h);
     ep::log_msg("core", "LiveReload enabled; starting 1s monitor thread");

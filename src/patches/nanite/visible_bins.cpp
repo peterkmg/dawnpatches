@@ -1,6 +1,6 @@
 // NaniteVisibleBins: topology-cached inverted Bin -> PersistentIndex Nanite visibility culling.
 // Eliminates empty GPU ExecuteIndirect dispatches across main-view and VSM Nanite raster/shading bins
-// while replacing the per-frame ~25,000-primitive pointer-chasing scan with a cached inverted CSR table
+// while replacing the per-frame scan of primitive pointers with a cached inverted CSR table
 // plus last-hit shortcut and stack tested-invisible bitset.
 
 #include "engine/nanite.hpp"
@@ -1047,7 +1047,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

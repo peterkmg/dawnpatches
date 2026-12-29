@@ -298,7 +298,7 @@ Patch g_pso_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_compute_pso_cache,
     poll_pso,

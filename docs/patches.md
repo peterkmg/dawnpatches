@@ -1,62 +1,362 @@
-# Patch Reference (44 Patches)
+# Patch reference
 
-All 44 patches are grouped into three player-facing INI sections (`[General]`, `[Optional]`, `[Platform]`) plus `[Diagnostics]`. Compatibility requirements (OS, CPU instruction sets, GPU vendor) are enforced in code regardless of INI settings.
+Each patch heading matches a switch in `EnginePatches.ini`. The default is **on** for
+[General](#general) and [Platform](#platform), **off** for [Optional](#optional).
+`Enabled=off` under `[General]` takes precedence over all three sections.
 
-## `[General]` (39 Lossless Universal Patches, Default: `auto` = ON)
+The plugin checks the game build, hardware requirements and expected code at each
+patch site. If a check fails, the affected patch stays off. To see why a patch was
+skipped, set `VerboseLogging=on` under `[Diagnostics]` and restart the game.
 
-| Patch | Subsystem | Requirement | What It Does |
-| --- | --- | --- | --- |
-| `AllocInfoKeyFix` | D3D12 | Any | Fixes UE 5.5 D3D12 resource-allocation cache key bug to prevent repeated false cache misses. |
-| `ComputePsoCacheFast` | D3D12 | Any | Lock-free seqlock fast path for hot compute PSO cache lookups without reader contention. |
-| `ScatterUploadKeepCap` | D3D12 | Any | Retains scatter-upload staging `TArray` capacity across frames to eliminate repeated reallocs. |
-| `D3D12SRVResidencyDedup` | D3D12 | Any | Deduplicates redundant SRV residency handle registrations inside D3D12 command recording. |
-| `PSOFirstUseGuard` | D3D12 | `CMPXCHG16B` | Checks `[stats+0] == -1` before executing `lock cmpxchg` on already-stamped PSOs. |
-| `NaniteCurrentHZBCull` | Nanite | Any | Builds current-frame Nanite-only FurthestHZB before non-Nanite deferred culling (zero 1-frame camera-turn lag). |
-| `NaniteVisibleBins` | Nanite | Any | Topology-cached inverted Bin -> Primitive visibility culling for main-view and VSM Nanite bins. |
-| `NaniteRasterBatch` | Nanite | Any | Deduplicates per-bin PSO/pass/view state and guards PSO validation in Nanite SW/HW dispatch loops. |
-| `NaniteFixedBinMerge` | Nanite | Any | Merges Nanite fixed-function raster bins sharing identical pipeline state. |
-| `NanitePixelShade` | Nanite | Any | Fail-closed 3,692-shader allowlist promoting non-derivative Nanite shading CS from 2x2 Quad Mode to Pixel Mode. |
-| `LumenCardMarginCache` | Lumen | Any | Caches Lumen mesh-card margin bounds across unchanged frames with 4-card software prefetching. |
-| `LumenPrimFast` | Lumen | Any | Accelerates Lumen scene primitive group bounds and mesh-card update traversal. |
-| `GdfPendingDefer` | GDF | Any | Exact resident-mip snapshot comparison skipping redundant global distance-field clipmap recomposes. |
-| `VTDirectUpdate2D` | VirtualTexture | Any | Eliminates redundant staging copies during 2D virtual texture page updates. |
-| `VTResidencySIMD` | VirtualTexture | SSE2 | Vectorized SSE2 scan of virtual texture page residency tables. |
-| `VTRefaultGuard` | VirtualTexture | Any | Stops UE 5.5 VT physical-pool false-eviction thrash with 0 MiB extra VRAM. |
-| `IoScatterBlockCache` | Streaming | Any | Exact-input-verified Oodle decoded-block cache (auto-sizes 128/256/512 MiB by available RAM). |
-| `IoStoreSyncScatter` | Streaming | Any | Executes ready IOStore block scatter inline on the caller instead of bouncing through worker queues. |
-| `ChaosSweepSIMD` | Physics | SSE2 | Bit-exact branchless 128-bit SSE2 Chaos BVH sweep traversal with early filter masks and node prefetching. |
-| `ChaosRaycastSIMD` | Physics | SSE2 | Bit-exact branchless 128-bit SSE2 Chaos BVH raycast traversal eliminating `__chkstk` overhead. |
-| `ClothWorkerWriteback` | Cloth | Any | Offloads ChaosCloth `WriteSimulationData` to cloth workers and skips empty PhysicsField queries. |
-| `ClothWorkerRefToLocal` | Cloth | Any | Skips dead `BoneTransforms` identity fills and offloads cloth `RefToLocal` computation to workers. |
-| `ClothPointNormalsFast` | Cloth | AVX + FMA | Bit-exact (0 ULP) single-pass 128-bit FMA cloth face+vertex normals eliminating heap malloc/free. |
-| `SkinLodBones` | Animation | Any | Computes `RefToLocal` matrices only for active LOD bones instead of full skeleton. |
-| `SkinKeepCapacity` | Animation | Any | Retains pooled `ReferenceToLocal` `TArray` capacity instead of shrinking and reallocating every frame. |
-| `SkinCSCopyRequired` | Animation | Any | Copies only LOD-required and extra bone component-space transforms into GPUSkin dynamic data. |
-| `PPVolumeAabb` | Scene | Any | Skips precise Chaos collision checks for distant PostProcessVolumes outside `BlendRadius` via conservative AABB pre-test. |
-| `HISMInverseCache` | Scene | Any | Exact 128-byte matrix-value + MXCSR cache for HISM dynamic gather inverse calls. |
-| `MaterialRelevanceInlineModels` | Scene | Any | Eliminates temporary heap-allocated `{1, 4}` `TArray` in `UMaterialInterface::GetRelevance_Concurrent`. |
-| `RVTOrderedFlagScan` | Scene | SSE2 | Scans scene primitive RVT membership flags 16 bytes at a time with SSE2 in exact primitive order. |
-| `NoopVectorCtorOff` | GC | Any | Skips redundant zero-initialization loops on trivially constructible GC buffers. |
-| `GCReferenceBatch` | GC | Any | Single-pass register bitmask validation and set-bit packing for GC reference batches. |
-| `GCMarkSingleAtomic` | GC | Any | Fuses `MarkAsReachableInterlocked_ForGC` bit-clear and bit-set into one locked CAS. |
-| `GCIncrementalReachability` | GC | Any | Enables UE native time-sliced GC reachability (`TimeLimitMs=1.5`) via compiled `TObjectPtr` barriers, eliminating GC traversal hitches. |
-| `GCAssetClusters` | GC | Any | Enables UE native GC asset clustering to shrink the reachability graph and GC pause times. |
-| `WorkerSpinShort` | Scheduling | Any | Reduces idle task-worker busy-spin iterations from 53 to 1 before sleeping, lowering core contention. |
-| `ShaderSceneCullingBounds` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `ComputeExplicitCellBounds` (2 shaders) to a 1024-thread groupshared reduction (`0` ULP diffs). |
-| `ShaderLumenPow2Div` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `ScreenProbeIntegrateCS` (12 shaders) replacing power-of-two integer division/modulo with shifts and masks. |
-| `ShaderNaniteWPOLoopLDS` | Shaders (DXIL) | Any | Runtime SM 6.6 DXIL rewrite of `MicropolyRasterize` (147 shaders, UE 5.8.4 port) re-rolling WPO vertex loops and staging read-only uniforms to LDS (`104.9 -> 65.7` mean regs, `0/147` spills). |
+## General
 
-## `[Optional]` (3 Trade-off or Experimental Patches, Default: `off`)
+[Direct3D 12](#direct3d-12) · [Nanite](#nanite) · [Lumen and distance fields](#lumen-and-distance-fields) ·
+[Virtual textures](#virtual-textures) · [Streaming](#streaming) · [Physics and cloth](#physics-and-cloth) ·
+[Compute shaders](#compute-shaders) · [Animation and scene](#animation-and-scene) ·
+[Garbage collection and scheduling](#garbage-collection-and-scheduling)
 
-| Patch | Subsystem | Trade-off / Notes |
-| --- | --- | --- |
-| `DFShadowSinglePass` | D3D12 | Single-pass DF shadow object scatter using fixed 256 objects/tile capacity instead of dynamic 2-pass compaction. |
-| `ListTimestampsOff` | D3D12 | Disables per-command-list GPU timestamp queries (+2-3% GPU FPS; breaks Dynamic Resolution and `stat gpu` overlays). |
-| `TickBatch` | Scheduling | Experimental: batches opted-in zero-prerequisite GameThread ticks; shares one completion event per tick group and can reorder high-priority dependent ticks. |
+### Direct3D 12
 
-## `[Platform]` (2 Hardware- / OS-Specific Lossless Patches, Default: `auto`)
+#### AllocInfoKeyFix
 
-| Patch | Subsystem | Auto-Enable Rule | What It Does |
-| --- | --- | --- | --- |
-| `NanitePersistentCull` | Nanite | NVIDIA GPUs | Enables UE's built-in single-pass persistent-threads Nanite hierarchy + cluster culling, removing ~40 GPU compute barriers/frame. |
-| `FastMemcpyERMS` | Platform/Wine | Wine/Proton + ERMS CPU | Replaces `VCRUNTIME140.dll` `memcpy`/`memmove` IAT slots with SSE2 + hardware ERMS + 64B-aligned non-temporal stores (`movntdq` + `sfence`). Never activates on native Windows. |
+Unreal caches the memory requirements of textures and buffers. Uninitialized padding
+can give two identical resource descriptions different cache keys. This clears the
+padding before hashing so the second request can reuse the first answer.
+
+#### ComputePsoCacheFast
+
+Many draws ask whether the same compute pipeline state object (PSO) is ready.
+A small cache keeps recent answers keyed by shader. Readers check a sequence counter
+to detect concurrent writes and fall back to the engine lookup on a miss or conflict.
+
+#### ScatterUploadKeepCap
+
+The number of scattered buffer updates varies from frame to frame. Shrinking the
+staging arrays after a quiet frame can force another allocation on the next busy one.
+This keeps the space available while resetting the number of entries in use.
+
+#### D3D12SRVResidencyDedup
+
+When Unreal binds a shader resource view, it needs to keep the underlying resource
+in GPU memory. The state tracking path already records that requirement. This skips
+the second registration when building the view table.
+
+#### PSOFirstUseGuard
+
+The engine records the first frame that uses each pipeline. It can keep issuing
+locked writes long after that frame. This checks for an unset counter first and
+keeps the atomic update for competing first users. Requires `CMPXCHG16B` to install.
+
+### Nanite
+
+#### NaniteCurrentHZBCull
+
+Ordinary meshes can sit entirely behind Nanite geometry. This builds a hierarchical
+depth buffer (HZB) from this frame's Nanite pass early enough to reject hidden
+instances. The final depth, velocity and stencil passes keep their original order.
+
+#### NaniteVisibleBins
+
+Nanite groups work into bins for materials and raster states. Some bins have no
+visible geometry in the camera or shadow view. A cached list of primitives per bin
+lets the renderer stop at the first visible member and skip empty dispatches.
+
+#### NaniteRasterBatch
+
+Consecutive raster bins often use the same pipeline, pass and view. Both the
+hardware and software raster loops reuse unchanged state between bins and still
+account for the pipeline uses in the engine's statistics.
+
+#### NaniteFixedBinMerge
+
+A material can occupy a programmable raster bin even when its active features
+need no custom vertex or pixel work. This checks the material flags and routes
+eligible draws to the matching built-in fixed-function bin.
+
+#### NanitePixelShade
+
+Shading a 2×2 block can require extra pixels just to compute derivatives. For a
+list of reviewed shaders that can run independently per pixel, Nanite uses pixel
+mode. Unrecognized shaders keep the original quad mode.
+
+#### NaniteUploadTwoWorkerNT
+
+A burst of streamed geometry can create one copy task per page and occupy most
+workers at once. Large batches are split by byte count between two workers, which
+stream whole cache lines to the upload buffer. Small batches run inline. The engine
+still waits for the copies and releases each read request.
+
+### Lumen and distance fields
+
+#### LumenCardMarginCache
+
+Lumen stores surface lighting on small projections called mesh cards. After a
+batch needs no updates, this records how far the camera can move before a distance
+test could change. Small movements can skip the scan until the batch changes.
+
+#### LumenPrimFast
+
+Lumen also scans groups of scene objects to decide which surfaces need updates.
+This reuses earlier distance decisions while they remain valid and checks several
+bounds at once with SSE2 when it has to scan again.
+
+#### GdfPendingDefer
+
+A pending streaming request can trigger repeated rebuilds of the same region of
+the global distance field. This compares the resident detail levels of the source
+assets and defers redundant work while they stay unchanged. Missing or stale
+snapshots send the work back through the normal update path.
+
+### Virtual textures
+
+#### VTDirectUpdate2D
+
+Uploading a tile through an intermediate texture requires a lock, an unlock and
+another copy. This updates the destination texture directly and accounts for the
+tile border once when locating the source pixels.
+
+#### VTResidencySIMD
+
+Unreal counts how many virtual texture pages are resident when managing the
+physical pool. This checks eight page entries together with SSE2 and counts the
+matching bits in the result.
+
+#### VTRefaultGuard
+
+A visible tile can go long enough without feedback to be evicted, then immediately
+displace another recently used tile when requested again. This tracks recent
+evictions and can defer a repeat request until an older slot is available. The
+texture can use a coarser resident mip in the meantime. New tiles keep the usual
+eviction threshold.
+
+### Streaming
+
+#### IoScatterBlockCache
+
+Different reads can request parts of the same compressed block. This caches the
+decoded data and compares the full input bytes and encryption key before reuse.
+The default cache size ranges from 128 MiB to 2 GiB based on total and available
+RAM. Requires SSE4.1, AES-NI and AVX2.
+
+#### IoStoreSyncScatter
+
+Processing a ready block can take another trip through the worker queue. The I/O
+dispatcher decompresses and distributes the data directly,
+avoiding a worker wake-up while doing more work on the dispatcher itself.
+
+### Physics and cloth
+
+#### ChaosSweepSIMD
+
+Sweeping a shape through the scene visits many boxes in the collision tree.
+This tests box intersections with SSE2, checks collision filters before fetching
+full object data and prefetches child nodes during traversal.
+
+#### ChaosRaycastSIMD
+
+Ray queries repeatedly test where a ray enters and leaves a box. This keeps the
+calculations in double precision using SSE2 and avoids the large temporary stack
+frame in the original traversal.
+
+#### ClothWorkerWriteback
+
+The game thread normally collects cloth results after simulation. Each worker
+writes back its own results before signaling completion, so the game thread can
+skip that step. Empty physics fields also skip a query when there is no data to clear.
+
+#### ClothWorkerRefToLocal
+
+Preparing the bone matrices needed by cloth can hold up the game thread. The cloth
+worker calculates them as part of its simulation task. It also skips filling
+temporary transforms with identity matrices just before they are overwritten.
+
+#### ClothPointNormalsFast
+
+Calculating cloth normals in two passes allocates an array of face normals and
+reads it back for each vertex. This accumulates the contributions as faces are
+processed, preserving the arithmetic order. Requires AVX and FMA with OS support.
+
+### Compute shaders
+
+These switches affect compute shaders as Unreal creates them. The plugin checks
+the shader structure and rewrites matching DXIL bytecode in memory. An unfamiliar
+variant keeps its original code. Restart after changing these switches so already
+created shaders pick up the change.
+
+#### ShaderSceneCullingBounds
+
+A cell with many chunks makes one group of threads iterate over them in sequence.
+This spreads the chunks across 16 sets of lanes, then combines their minimum and
+maximum coordinates in shared memory to produce one bounding box.
+
+#### ShaderLumenPow2Div
+
+Lumen uses integer division and remainder to locate probes in a grid. When the
+divisor is a power of two, shifts and masks give the same answer. Other dimensions
+keep the original division and remainder operations.
+
+#### ShaderNaniteWPOLoopLDS
+
+Nanite's software rasterizer repeats vertex deformation code for materials using
+world position offset. This folds matching copies back into a loop and shares
+values common to the whole thread group. Fewer temporary values need to be kept
+in registers at the same time.
+
+#### ShaderLumenGdfNormalHoist
+
+Lumen samples the global distance field on both sides of each axis to estimate a
+surface normal. This looks up all six pages first. If all are present, the GPU can
+issue the six texture reads together. Missing pages keep the original guarded reads.
+
+#### ShaderAllocaScalarize
+
+Small local arrays in Lumen tracing shaders can end up in GPU memory when indexed
+dynamically. For arrays whose elements are written once, this replaces lookups
+with a selection among individual values the compiler can keep in registers.
+
+### Animation and scene
+
+#### SkinLodBones
+
+A distant character's mesh may use only part of its skeleton. When building
+skinning matrices, this visits the bones required by the active level of detail
+(LOD) plus any extra bones requested by the engine. Duplicate indices are removed.
+
+#### SkinKeepCapacity
+
+Pooled animation buffers pass between characters with different skeleton sizes.
+This lets a smaller skeleton reuse the buffer without shrinking it, leaving the
+space available for the next larger one.
+
+#### SkinCSCopyRequired
+
+Preparing data for GPU skinning also involves copying component-space transforms.
+This limits the copy to the active LOD's required and extra bones. It complements
+`SkinLodBones`, which changes the matrix calculation itself.
+
+#### PPVolumeAabb
+
+Checking whether the camera is inside a post-processing volume can involve a
+physics query. A cheap distance check against the enclosing box rules out volumes
+beyond their blend radius. Nearby volumes still use the precise test.
+
+#### HISMInverseCache
+
+Drawing hierarchically instanced meshes can require the same inverse transform
+many times. This reuses a successful, finite inverse only when the input matrix
+and floating-point state match exactly.
+
+#### MaterialRelevanceInlineModels
+
+The engine allocates a temporary two-element array to test for two shading models
+when deciding how to draw a material. A single bit mask tests the same pair without
+allocating storage.
+
+#### RVTOrderedFlagScan
+
+When drawing a runtime virtual texture, most scene primitives may be irrelevant.
+This checks 16 membership flags at once, skips empty runs and visits the remaining
+primitives in their original order.
+
+### Garbage collection and scheduling
+
+#### NoopVectorCtorOff
+
+Some scratch arrays call an empty constructor for every element. Turning this
+patch **on** skips the loop only for the recognized empty constructor. Other
+constructors still run.
+
+#### GCReferenceBatch
+
+The garbage collector filters batches of object references before tracing them.
+This records valid entries in a bit mask during one pass and packs the selected
+references into the work buffer in order.
+
+#### GCMarkSingleAtomic
+
+Marking an object reachable changes two flags in the same word. This combines
+the changes in one atomic compare-and-swap and retries if another worker has
+modified the word.
+
+#### GCIncrementalReachability
+
+Tracing a large graph of live objects can take up a single frame. This enables
+Unreal's incremental traversal with a target budget of 1.5 ms per slice. The
+game's object pointer write barriers track references changed between slices.
+Other stages of garbage collection can still pause the game.
+
+#### GCAssetClusters
+
+Repeatedly tracing references between related objects adds work to each
+collection. Unreal can group eligible cooked assets and static level actors into
+clusters and track references between those groups.
+
+#### WorkerSpinShort
+
+Idle task workers poll for new work before sleeping. This cuts the polling loop
+from 53 rounds to one, leaving more CPU time for busy threads. A worker that has
+already gone to sleep may need to wake up for the next task.
+
+## Optional
+
+These patches default to **off**. Some exchange memory for work elsewhere.
+The lossy options can affect rendering, diagnostics or gameplay timing.
+
+#### AkSwitchAsyncPreload
+
+Spawning a character can block the game thread while it loads a Wwise audio
+switch. This requests known switches asynchronously as the world loads and keeps
+their handles until a world change or disable. Audio resources initialize earlier
+and can stay in memory longer.
+
+#### D3D12PoolRetention
+
+Streaming bursts can arrive just after Unreal frees an empty buffer pool.
+This keeps empty large upload pools for up to 7,200 frames while their combined
+size is at most 192 MiB. Above that threshold, the usual 20-frame policy applies.
+Default buffer and render graph pools are kept for 120 frames independently,
+so 192 MiB is not a cap on total extra memory. Requires `CMPXCHG16B`.
+
+#### D3D12LargeUploadL0
+
+With Resizable BAR, CPU writes to a staging buffer can cross PCIe into video
+memory. This requests write-combined system RAM for upload buffers of at least
+9 MiB. The GPU then has to fetch the data across the bus, which can slow a
+GPU-bound game. If the driver rejects the heap, the original request is retried.
+
+#### DFShadowSinglePass
+
+**Lossy.** Distance-field shadows normally count objects before packing their
+indices into tiles. This skips the counting pass and gives each tile a fixed
+capacity of 256 objects by default. Dense tiles can lose shadow casters.
+
+#### ListTimestampsOff
+
+**Lossy.** Turning this **on** removes the GPU timestamp queries at the start
+and end of each command list. Dynamic resolution and the `stat gpu` profiler
+depend on those timings. Leave it off if you use either feature.
+
+#### TickBatch
+
+**Lossy.** The game can schedule many small updates as separate tasks. This
+groups eligible game-thread ticks that allow batching and have no prerequisites.
+The group shares a completion event, which can change when dependent updates run.
+
+## Platform
+
+These patches default to **on** and require a compatible system.
+
+#### NanitePersistentCull
+
+Nanite normally issues separate dispatches as it walks the geometry hierarchy.
+This uses Unreal's persistent workers to process hierarchy nodes and clusters
+in one pass. It requires an **NVIDIA primary display adapter**. If the vendor is
+unknown, the patch stays off. On hybrid systems the display adapter can differ
+from the GPU rendering the game.
+
+#### FastMemcpyERMS
+
+On **Wine or Proton with an ERMS-capable CPU**, this redirects the game's
+`memcpy` and `memmove` imports. The replacement selects between short vector
+copies, hardware string moves and streaming stores for large buffers. Native
+Windows keeps its own runtime routines.

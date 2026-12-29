@@ -463,7 +463,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {.avx = true, .fma = true},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

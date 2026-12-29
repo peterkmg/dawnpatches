@@ -1,8 +1,7 @@
 // VTRefaultGuard: adaptive refault-guarded eviction for Virtual Texture physical page pools.
 // Breaks the 60 < 256 feedback-period false-eviction ping-pong loop when a VT pool's visible
 // working set slightly exceeds capacity, without slowing eviction of genuinely off-screen tiles.
-// Placed in [Optional] (default off) because blocking a refaulting tile causes it to sample its
-// resident coarser mip parent until a genuinely cold (>ProtectFrames) LRU slot is available.
+// A deferred request can use a coarser resident mip until an older slot becomes available.
 
 #include "engine/vt_streaming.hpp"
 #include "runtime/build_profile.hpp"
@@ -329,7 +328,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

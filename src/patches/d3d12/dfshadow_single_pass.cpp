@@ -3,7 +3,7 @@
 // Uses strict W^X separation: latched state lives in NearDataSlab (PAGE_READWRITE) while the
 // RenderThread latch trampoline lives in NearCodeSlab (PAGE_EXECUTE_READ).
 // Placed in [Optional] (default off) because fixed-stride tile capacity trades dynamic compaction
-// for skipping the counting pass; 256 objects/tile covers all tested outdoor scenes cleanly.
+// for skipping the counting pass. Dense tiles can overflow.
 
 #include "runtime/config.hpp"
 #include "runtime/log.hpp"
@@ -235,7 +235,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_on = false,
     },
     set_enabled,
     poll_config,

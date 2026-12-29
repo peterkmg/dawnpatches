@@ -2,8 +2,7 @@
 // UCinematicSubsystem holds a TMap<FName, TSoftObjectPtr<UAkSwitchValue>> at +0x470 (combat/crowd
 // voice grunt switches). Crowd NPC BeginPlay looks up an entry and calls LoadSynchronous() on a
 // stack copy, which invokes FSoftObjectPath::TryLoad -> StaticLoadObject -> FlushAsyncLoading()
-// on the GameThread whenever a switch asset is not yet in memory (measured 31-45 ms single-frame
-// freezes on village1).
+// on the GameThread whenever a switch asset is not yet in memory.
 //
 // This patch hooks GetSubsystem<UCinematicSubsystem>(World) with a single aligned 5-byte jmp
 // replacing the single 5-byte prologue instruction `mov [rsp+8], rbx`. When a populated
@@ -585,7 +584,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_on = false,
     },
     set_enabled,
     nullptr,

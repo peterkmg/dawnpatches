@@ -131,7 +131,7 @@ Patch g_gc_mark_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_gc_mark_atomic,
     nullptr,

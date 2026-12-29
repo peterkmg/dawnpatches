@@ -58,7 +58,8 @@ void detect_gpu(PlatformInfo& info) {
   for (DWORD idx = 0; EnumDisplayDevicesA(nullptr, idx, &dd, 0); ++idx) {
     bool primary = (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0;
     bool active = (dd.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0;
-    if (!active && idx > 0) continue;
+    // A secondary adapter cannot identify an unknown primary display.
+    if (!active || !primary) continue;
 
     GpuVendor vendor = GpuVendor::Unknown;
     if (contains_ci(dd.DeviceID, "VEN_10DE") || contains_ci(dd.DeviceString, "NVIDIA")) {
@@ -70,12 +71,12 @@ void detect_gpu(PlatformInfo& info) {
       vendor = GpuVendor::Intel;
     }
 
-    if (vendor != GpuVendor::Unknown && (primary || info.gpu_vendor == GpuVendor::Unknown)) {
+    if (vendor != GpuVendor::Unknown) {
       info.gpu_vendor = vendor;
       std::strncpy(info.gpu_name, dd.DeviceString, sizeof(info.gpu_name) - 1);
       info.gpu_name[sizeof(info.gpu_name) - 1] = '\0';
-      if (primary) break;
     }
+    break;
   }
 }
 } // namespace

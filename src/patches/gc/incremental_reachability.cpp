@@ -130,7 +130,7 @@ Patch g_gc_inc_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_gc_incremental_reachability,
     nullptr,

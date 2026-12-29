@@ -1,6 +1,5 @@
 // SkinCSCopyRequired: copy only LOD-required + extra bone component-space transforms into
 // FDynamicSkelMeshObjectDataGPUSkin instead of copying the entire skeleton every frame.
-// Placed in [Optional] (default off), matching the verified default profile.
 
 #include "engine/core.hpp"
 #include "runtime/build_profile.hpp"
@@ -215,7 +214,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

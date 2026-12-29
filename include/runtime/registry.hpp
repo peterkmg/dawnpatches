@@ -5,6 +5,8 @@
 
 namespace ep {
 
+struct PlatformInfo;
+
 enum class Fidelity : std::uint8_t {
   Lossless = 0,
   Tradeoff,
@@ -18,7 +20,7 @@ enum class PlatformScope : std::uint8_t {
 
 enum class GpuScope : std::uint8_t {
   Any = 0,
-  NvidiaVerified,
+  NvidiaOnly,
 };
 
 enum class IniSection : std::uint8_t {
@@ -47,7 +49,7 @@ struct PatchMeta {
   PlatformScope platform = PlatformScope::Universal;
   GpuScope gpu = GpuScope::Any;
   CpuReq cpu_req{};
-  bool default_auto_on = true;
+  bool default_on = true;
 };
 
 // Return values for set(bool enable):
@@ -70,8 +72,8 @@ std::size_t patch_count();
 Patch* patch_at(std::size_t idx);
 Patch* find_patch(const char* key);
 
-// Check OS / CPU / GPU eligibility independently of INI.
-bool is_patch_eligible(const PatchMeta& meta, const char** reason_out = nullptr);
+// Per-patch switch and compatibility checks, after the master switch.
+bool should_enable_patch(const PatchMeta& meta, const PlatformInfo& platform, const char** reason_out = nullptr);
 
 // Apply all configured patches according to EnginePatches.ini.
 void apply_all_patches();

@@ -64,7 +64,7 @@ Patch g_scatter_cap_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_scatter_upload_keep_cap,
     nullptr,

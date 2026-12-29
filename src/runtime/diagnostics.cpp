@@ -13,7 +13,7 @@ void init_diagnostics(DWORD main_tid) {
 }
 
 void poll_diagnostics() {
-  bool verbose = config_toggle("Diagnostics", "VerboseLogging", ToggleValue::Off) == ToggleValue::On;
+  bool verbose = config_toggle("Diagnostics", "VerboseLogging", false);
   set_verbose_logging(verbose);
 }
 

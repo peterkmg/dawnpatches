@@ -1,6 +1,6 @@
 // HISMInverseCache: exact 128-byte matrix-value + MXCSR cache for HISM dynamic gather inverse calls.
 // Caches only successful finite inverses with exact byte-for-byte input & MXCSR equality and restores
-// sticky FP exception flags. Placed in [Optional] (default off), matching the verified default profile.
+// sticky FP exception flags.
 
 #include "runtime/build_profile.hpp"
 #include "runtime/config.hpp"
@@ -187,7 +187,7 @@ Patch g_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = true,
+        .default_on = true,
     },
     set_enabled,
     poll_config,

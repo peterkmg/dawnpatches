@@ -670,16 +670,13 @@ void test_platform_and_registry() {
   check(plat.logical_cores >= 1, "logical_cores >= 1");
   check(plat.cpu.sse2, "x64 SSE2 detected");
 
-  ep::PatchMeta wine_only{};
-  wine_only.platform = ep::PlatformScope::WineOnly;
-  check(ep::is_patch_eligible(wine_only) == plat.is_wine, "WineOnly eligibility matches runtime");
-
   ep::register_builtin_patches();
   check(ep::patch_count() == 50, "all 50 patches registered");
   std::size_t n_gen = 0, n_opt = 0, n_plat = 0;
   for (std::size_t i = 0; i < ep::patch_count(); ++i) {
     const auto* p = ep::patch_at(i);
     check(p && p->meta.key && p->meta.key[0] && p->meta.summary && p->meta.summary[0], "valid patch metadata");
+    check(p->meta.default_on == (p->meta.section != ep::IniSection::Optional), "section default");
     if (p->meta.section == ep::IniSection::General) ++n_gen;
     else if (p->meta.section == ep::IniSection::Optional) ++n_opt;
     else if (p->meta.section == ep::IniSection::Platform) ++n_plat;
@@ -687,6 +684,57 @@ void test_platform_and_registry() {
   std::printf("Registry sections: General=%zu Optional=%zu Platform=%zu (total=%zu)\n",
               n_gen, n_opt, n_plat, ep::patch_count());
   check(n_gen + n_opt + n_plat == 50, "every patch assigned to General/Optional/Platform");
+}
+
+void test_patch_switches() {
+  char dir[MAX_PATH]{}, path[MAX_PATH]{};
+  DWORD len = GetTempPathA(MAX_PATH, dir);
+  if (!len || len >= MAX_PATH || !GetTempFileNameA(dir, "ept", 0, path)) {
+    check(false, "create temporary INI");
+    return;
+  }
+  FILE* ini = std::fopen(path, "wb");
+  if (!ini) {
+    check(false, "open temporary INI");
+    DeleteFileA(path);
+    return;
+  }
+  std::fputs("[General]\r\nAllocInfoKeyFix=off ; explicit veto\r\nClothPointNormalsFast=on\r\n"
+             "IoScatterBlockCache=auto\r\n[Optional]\r\nTickBatch=auto\r\nD3D12PoolRetention=ON\r\n"
+             "[Platform]\r\nNanitePersistentCull=on\r\nFastMemcpyERMS=on\r\n", ini);
+  std::fclose(ini);
+  ep::init_config(path);
+  ep::PlatformInfo machine{};
+  auto enabled = [&](const char* key) {
+    const auto* patch = ep::find_patch(key);
+    check(patch != nullptr, key);
+    return patch && ep::should_enable_patch(patch->meta, machine);
+  };
+  check(!enabled("AllocInfoKeyFix") && enabled("WorkerSpinShort"), "off overrides default on");
+  check(!enabled("TickBatch") && !enabled("ListTimestampsOff"), "optional patches require opt-in");
+  for (auto vendor : {ep::GpuVendor::Unknown, ep::GpuVendor::Intel, ep::GpuVendor::Amd, ep::GpuVendor::Nvidia}) {
+    machine.gpu_vendor = vendor;
+    check(enabled("NanitePersistentCull") == (vendor == ep::GpuVendor::Nvidia), "NVIDIA required even with on");
+  }
+  machine.cpu.erms = true;
+  check(!enabled("FastMemcpyERMS"), "native Windows skips Wine copy");
+  machine.is_wine = true;
+  check(enabled("FastMemcpyERMS"), "Wine with ERMS");
+  machine.cpu.erms = false;
+  check(!enabled("FastMemcpyERMS"), "Wine without ERMS");
+  machine.cpu.avx = true;
+  check(!enabled("ClothPointNormalsFast"), "AVX without FMA");
+  machine.cpu.fma = true;
+  check(enabled("ClothPointNormalsFast"), "AVX and FMA");
+  check(!enabled("D3D12PoolRetention"), "optional on still checks CMPXCHG16B");
+  machine.cpu.cmpxchg16b = true;
+  check(enabled("D3D12PoolRetention"), "optional on with compatible CPU");
+  machine.cpu.avx2 = machine.cpu.sse41 = true;
+  check(!enabled("IoScatterBlockCache"), "cache requires AES-NI");
+  machine.cpu.aes = true;
+  check(enabled("IoScatterBlockCache"), "legacy value falls back to default on");
+  ep::init_config(nullptr);
+  DeleteFileA(path);
 }
 } // namespace
 
@@ -700,6 +748,7 @@ int main() {
   test_dxbc_dxil_codec();
   test_nanite_nt_copy_differential();
   test_platform_and_registry();
+  test_patch_switches();
   if (g_fails == 0) {
     std::printf("PASS: all unit & differential tests succeeded\n");
     return 0;

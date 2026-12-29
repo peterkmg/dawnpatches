@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(DawnwalkerEnginePatches VERSION 0.1.0 LANGUAGES CXX)
+project(DawnwalkerEnginePatches VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -94,6 +94,7 @@ add_library(ep_core STATIC ${EP_RUNTIME_SOURCES} ${EP_PATCH_SOURCES})
 target_include_directories(ep_core PUBLIC include)
 
 add_library(EnginePatches SHARED src/runtime/entry.cpp)
+target_compile_definitions(EnginePatches PRIVATE EP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(EnginePatches PRIVATE ep_core kernel32 user32)
 set_target_properties(EnginePatches PROPERTIES
   PREFIX ""

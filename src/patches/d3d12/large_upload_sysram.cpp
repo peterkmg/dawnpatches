@@ -1,18 +1,8 @@
-// D3D12LargeUploadL0:
-// Under ReBAR (resizable BAR) on vkd3d-proton, D3D12_HEAP_TYPE_UPLOAD buffers are placed in
-// DEVICE_LOCAL | HOST_VISIBLE VRAM (PCIe BAR). That accelerates small dynamic/constant buffers
-// read directly by GPU shaders, but caps CPU write throughput at PCIe BAR speed (~5.3-6.9 GB/s
-// on PCIe 3.0 x16), turning 32-64 MiB Nanite.PageUploadBuffer staging copies (which are already
-// followed by a GPU CopyBufferRegion into VRAM) into 8-12 ms stalls.
-//
-// This patch hooks FD3D12MemoryPool::Init's call to FD3D12Adapter::CreateBuffer (aligned 8-byte
-// atomic call displacement redirect) to obtain ID3D12Device* and atomically wrap its COM vtable
-// slot 27 (ID3D12Device::CreateCommittedResource). Only oversized (> 8 MiB, above the standard
-// 8 MiB BigBlockAllocator pool size) pure-buffer D3D12_HEAP_TYPE_UPLOAD allocations such as
-// 16-64 MiB Nanite.PageUploadBuffer staging buffers are passed to the driver as
-// D3D12_HEAP_TYPE_CUSTOM (CPUPageProperty=WRITE_COMBINE, MemoryPoolPreference=L0), placing them
-// in write-combined system RAM (~16.7-19.5 GB/s CPU write) while keeping all <= 8 MiB upload and
-// constant pools in ReBAR VRAM and preserving UE's internal FD3D12Resource::HeapType == UPLOAD.
+// With ReBAR, an upload heap can be CPU-visible VRAM. Writing a large staging buffer
+// then crosses PCIe on the CPU, even if the GPU will copy the data into VRAM again.
+// Request write-combined system memory for uploads of at least 9 MiB. This moves the
+// transfer to the GPU copy and leaves the standard 8 MiB pool alone. Retry with the
+// original heap if the driver rejects the request.
 
 #include "runtime/build_profile.hpp"
 #include "runtime/log.hpp"
@@ -272,13 +262,13 @@ Patch g_patch{
     PatchMeta{
         .key = kTag,
         .subsystem = "d3d12",
-        .summary = "Place oversized (>8 MiB) D3D12 upload staging buffers in L0 write-combined system RAM instead of PCIe ReBAR",
+        .summary = "Place oversized (>=9 MiB) D3D12 upload staging buffers in L0 write-combined system RAM instead of PCIe ReBAR",
         .section = IniSection::Optional,
         .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_on = false,
     },
     set_enabled,
     nullptr,

@@ -67,7 +67,7 @@ Patch g_list_ts_patch{
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
         .cpu_req = {},
-        .default_auto_on = false,
+        .default_on = false,
     },
     set_list_timestamps,
     nullptr,
