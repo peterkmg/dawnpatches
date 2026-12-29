@@ -99,7 +99,7 @@ bool validate_elements_bounds(const std::int32_t* elements, std::int32_t num_tri
 
 // Disable implicit FP contraction so vertex squared-length uses separate mul+add matching
 // stock AVX2 ISPC (0x43DFB7/C6/CB), while explicit _mm_fmadd/_mm_fmsub intrinsics emit exact FMAs.
-__attribute__((target("avx,fma"), optimize("fp-contract=off")))
+__attribute__((target("avx,fma")))
 void compute_point_normals_fused_fma(float* out_normals, const float* points,
                                      const std::int32_t* elements, std::int32_t num_tris,
                                      std::int32_t num_indices) {
@@ -357,6 +357,16 @@ bool self_test() {
     return false;
   }
 
+  // Two identical faces per vertex. Contracting the vertex length calculation
+  // can shift the four-wide result by one ULP relative to the scalar tail.
+  const float repeat_pts[18] = {
+      0, 0, 0, -6, -4, 2, 7, 4, -4,
+      0, 0, 0, -6, -4, 2, 7, 4, -4,
+  };
+  const std::int32_t repeat_tris[12] = {0, 1, 2, 0, 1, 2, 3, 4, 5, 3, 4, 5};
+  compute_point_normals_fused_fma(vout, repeat_pts, repeat_tris, 4, 6);
+  if (std::memcmp(vout, vout + 15, 3 * sizeof(float)) != 0) return false;
+
   float zpts[9]{};
   compute_point_normals_fused_fma(out, zpts, tri, 1, 3);
   return out[0] == 1.0f && out[1] == 0.0f && out[2] == 0.0f;
@@ -473,5 +483,7 @@ Patch g_patch{
 } // namespace
 
 void register_cloth_point_normals() { register_patch(&g_patch); }
+
+bool test_cloth_point_normals() { return self_test(); }
 
 } // namespace ep::patches

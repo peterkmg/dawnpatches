@@ -23,10 +23,6 @@ namespace {
 
 constexpr const char* kTag = "FastMemcpyERMS";
 
-using u16_u = std::uint16_t __attribute__((aligned(1), may_alias));
-using u32_u = std::uint32_t __attribute__((aligned(1), may_alias));
-using u64_u = std::uint64_t __attribute__((aligned(1), may_alias));
-
 std::atomic<std::int32_t> g_nt_threshold{131072};
 int g_ready = 0;
 IatPatch g_iat_mc{};
@@ -52,30 +48,30 @@ inline void copy_1_to_64(std::uint8_t* d, const std::uint8_t* s, std::size_t n) 
     return;
   }
   if (n >= 8) {
-    std::uint64_t a = *reinterpret_cast<const u64_u*>(s);
-    std::uint64_t b = *reinterpret_cast<const u64_u*>(s + n - 8);
-    *reinterpret_cast<u64_u*>(d) = a;
-    *reinterpret_cast<u64_u*>(d + n - 8) = b;
+    __m128i a = _mm_loadu_si64(s);
+    __m128i b = _mm_loadu_si64(s + n - 8);
+    _mm_storeu_si64(d, a);
+    _mm_storeu_si64(d + n - 8, b);
     return;
   }
   if (n >= 4) {
-    std::uint32_t a = *reinterpret_cast<const u32_u*>(s);
-    std::uint32_t b = *reinterpret_cast<const u32_u*>(s + n - 4);
-    *reinterpret_cast<u32_u*>(d) = a;
-    *reinterpret_cast<u32_u*>(d + n - 4) = b;
+    __m128i a = _mm_loadu_si32(s);
+    __m128i b = _mm_loadu_si32(s + n - 4);
+    _mm_storeu_si32(d, a);
+    _mm_storeu_si32(d + n - 4, b);
     return;
   }
   if (n >= 2) {
-    std::uint16_t a = *reinterpret_cast<const u16_u*>(s);
+    __m128i a = _mm_loadu_si16(s);
     std::uint8_t b = s[n - 1];
-    *reinterpret_cast<u16_u*>(d) = a;
+    _mm_storeu_si16(d, a);
     d[n - 1] = b;
     return;
   }
   if (n == 1) d[0] = s[0];
 }
 
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+__attribute__((noinline))
 void* copy_backward(void* dst, const void* src, std::size_t n) {
   auto* d = static_cast<std::uint8_t*>(dst) + n;
   const auto* s = static_cast<const std::uint8_t*>(src) + n;
@@ -97,7 +93,7 @@ void* copy_backward(void* dst, const void* src, std::size_t n) {
   return dst;
 }
 
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+__attribute__((noinline))
 void* copy_large(void* dst, const void* src, std::size_t n) {
   auto du = reinterpret_cast<std::uintptr_t>(dst);
   auto su = reinterpret_cast<std::uintptr_t>(src);
@@ -140,7 +136,7 @@ void* copy_large(void* dst, const void* src, std::size_t n) {
   return dst;
 }
 
-__attribute__((noinline, optimize("no-tree-loop-distribute-patterns")))
+__attribute__((noinline))
 void* fast_memcpy_erms(void* dst, const void* src, std::size_t n) {
   if (n <= 64) {
     if (n == 0 || dst == src) return dst;
@@ -175,8 +171,8 @@ void* fast_memcpy_erms(void* dst, const void* src, std::size_t n) {
   return copy_large(dst, src, n);
 }
 
-__attribute__((optimize("no-tree-loop-distribute-patterns")))
-void ref_memmove(std::uint8_t* d, const std::uint8_t* s, std::size_t n) {
+// Force independent byte reads in the self-test, even if a compiler recognizes a copy loop.
+void ref_memmove(std::uint8_t* d, const volatile std::uint8_t* s, std::size_t n) {
   if (d < s) {
     for (std::size_t i = 0; i < n; ++i) d[i] = s[i];
   } else if (d > s) {
@@ -386,5 +382,7 @@ Patch g_patch{
 } // namespace
 
 void register_fast_memcpy_erms() { register_patch(&g_patch); }
+
+bool test_fast_memcpy_erms() { return self_test(); }
 
 } // namespace ep::patches

@@ -19,6 +19,13 @@ else()
     -msse2 -mno-avx
   )
   add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN)
+
+  # Only explicit FMA intrinsics may round once in the cloth kernel.
+  set_source_files_properties(src/patches/cloth/point_normals.cpp PROPERTIES
+    COMPILE_OPTIONS "-ffp-contract=off")
+  # Keep the Wine copy implementation independent of CRT copy routines.
+  set_source_files_properties(src/patches/platform/wine/fast_memcpy_erms.cpp PROPERTIES
+    COMPILE_OPTIONS "-fno-builtin-memcpy;-fno-builtin-memmove")
 endif()
 
 set(EP_RUNTIME_SOURCES

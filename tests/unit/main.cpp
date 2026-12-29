@@ -20,6 +20,8 @@
 namespace ep {
 void register_builtin_patches();
 namespace patches {
+bool test_cloth_point_normals();
+bool test_fast_memcpy_erms();
 int run_gc_reference_batch_for_test(ue::FGCReferenceBatchContextRaw* ctx,
                                     void (*process_cb)(ue::FGCReferenceBatchContextRaw*));
 void run_nanite_nt_copy_for_test(std::uint8_t* dst, const std::uint8_t* src, std::size_t n);
@@ -747,6 +749,11 @@ int main() {
   test_allowlist_integrity();
   test_dxbc_dxil_codec();
   test_nanite_nt_copy_differential();
+  const auto& cpu = ep::platform().cpu;
+  if (cpu.avx && cpu.fma) {
+    check(ep::patches::test_cloth_point_normals(), "cloth FMA and separate vertex rounding");
+  }
+  check(ep::patches::test_fast_memcpy_erms(), "SSE2, rep movsb and non-temporal copies with overlap");
   test_platform_and_registry();
   test_patch_switches();
   if (g_fails == 0) {
