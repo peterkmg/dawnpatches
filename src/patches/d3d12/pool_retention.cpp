@@ -50,6 +50,7 @@ AtomicPatch8 g_patch_bufpool{};
 AtomicPatch8 g_patch_rdg{};
 FnCleanUp g_orig_cleanup = nullptr;
 std::atomic<bool> g_enabled{false};
+std::atomic<bool> g_pending_cleanup{false};
 std::atomic<std::uint64_t> g_budget_trims{0};
 bool g_prepared = false;
 bool g_ready = false;
@@ -78,17 +79,27 @@ std::uint64_t measure_empty_pool_bytes(void* self) {
   std::int32_t num = 0;
   std::memcpy(&pools, base + 0x50, sizeof(pools));
   std::memcpy(&num, base + 0x58, sizeof(num));
-  if (pools && num > 0 && num <= 4096) {
-    for (std::int32_t i = 0; i < num; ++i) {
-      const auto* pool = static_cast<const std::uint8_t*>(pools[i]);
-      if (!pool) continue;
-      std::uint64_t pool_size = 0;
-      std::uint64_t free_space = 0;
-      std::memcpy(&pool_size, pool + 0x10, sizeof(pool_size));
-      std::memcpy(&free_space, pool + 0x28, sizeof(free_space));
-      if (pool_size > 0 && pool_size == free_space) {
-        empty_bytes += pool_size;
+  if (num == 0) {
+    LeaveCriticalSection(cs);
+    return 0;
+  }
+  if (!pools || num < 0 || num > 4096) {
+    LeaveCriticalSection(cs);
+    return UINT64_MAX; // fail closed to stock retention
+  }
+  for (std::int32_t i = 0; i < num; ++i) {
+    const auto* pool = static_cast<const std::uint8_t*>(pools[i]);
+    if (!pool) continue;
+    std::uint64_t pool_size = 0;
+    std::uint64_t free_space = 0;
+    std::memcpy(&pool_size, pool + 0x10, sizeof(pool_size));
+    std::memcpy(&free_space, pool + 0x28, sizeof(free_space));
+    if (pool_size > 0 && pool_size == free_space) {
+      if (UINT64_MAX - empty_bytes < pool_size) {
+        empty_bytes = UINT64_MAX;
+        break;
       }
+      empty_bytes += pool_size;
     }
   }
   LeaveCriticalSection(cs);
@@ -200,28 +211,45 @@ bool prepare() {
   return true;
 }
 
+bool restore_all_sites() {
+  bool ok = true;
+  if (g_patch_rdg.installed) ok &= restore_patch8(kTag, g_patch_rdg);
+  if (g_patch_bufpool.installed) ok &= restore_patch8(kTag, g_patch_bufpool);
+  if (g_patch_upload.installed) ok &= restore_patch8(kTag, g_patch_upload);
+  return ok;
+}
+
+void poll_pool_retention() {
+  if (!g_pending_cleanup.load(std::memory_order_acquire)) return;
+  if (restore_all_sites()) {
+    g_pending_cleanup.store(false, std::memory_order_release);
+  }
+}
+
 int set_d3d12_pool_retention(bool enable) {
   if (!prepare()) return 0;
   if (enable) {
+    g_pending_cleanup.store(false, std::memory_order_release);
     g_enabled.store(true, std::memory_order_release);
     PatchTransaction tx;
     if ((!g_patch_upload.installed && !tx.apply(kTag, g_patch_upload)) ||
         (!g_patch_bufpool.installed && !tx.apply(kTag, g_patch_bufpool)) ||
         (!g_patch_rdg.installed && !tx.apply(kTag, g_patch_rdg))) {
+      g_enabled.store(false, std::memory_order_release);
       tx.rollback(kTag);
       bool any_installed =
           g_patch_upload.installed || g_patch_bufpool.installed || g_patch_rdg.installed;
-      if (!any_installed) g_enabled.store(false, std::memory_order_release);
+      if (any_installed) {
+        g_pending_cleanup.store(true, std::memory_order_release);
+      }
       return any_installed ? -1 : 0;
     }
     tx.commit();
     return 1;
   }
   g_enabled.store(false, std::memory_order_release);
-  bool ok = true;
-  if (g_patch_rdg.installed) ok &= restore_patch8(kTag, g_patch_rdg);
-  if (g_patch_bufpool.installed) ok &= restore_patch8(kTag, g_patch_bufpool);
-  if (g_patch_upload.installed) ok &= restore_patch8(kTag, g_patch_upload);
+  bool ok = restore_all_sites();
+  g_pending_cleanup.store(!ok, std::memory_order_release);
   return ok ? 0 : -1;
 }
 
@@ -234,11 +262,11 @@ Patch g_d3d12_pool_retention_patch{
         .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
-        .cpu_req = {},
+        .cpu_req = {.cmpxchg16b = true},
         .default_auto_on = false,
     },
     set_d3d12_pool_retention,
-    nullptr,
+    poll_pool_retention,
     nullptr,
 };
 
