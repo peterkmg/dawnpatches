@@ -2,6 +2,8 @@
 #include "runtime/patch.hpp"
 #include "runtime/pattern.hpp"
 #include "runtime/registry.hpp"
+#include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstring>
 
@@ -10,15 +12,16 @@ namespace {
 
 constexpr const char* kTag = "D3D12PoolRetention";
 
-// Narrow, immediate-only idle retention tuning for the three Nanite/buffer upload pools:
-//   - UploadBigBlock (system RAM upload heap): 20 -> 240 frames (~3.0s at 80 FPS)
-//   - DefaultBufPool (VRAM buffer pools):      20 -> 120 frames (~1.5s at 80 FPS)
-//   - FRDGBufferPool (RDG pooled buffers):     30 -> 120 frames (~1.5s at 80 FPS)
-// Texture pools (TexAlloc) and FastAllocator are intentionally left at stock retention
-// to keep VRAM and RAM growth tightly bounded on constrained GPUs.
-// All three sites patch a single immediate byte in place via aligned 8-byte atomic CAS
-// (no caves, no instruction-boundary changes, safe under live toggle).
-constexpr std::uint8_t kUploadBigBlockFrames = 240; // 0xF0 (mov edx, imm32 low byte)
+// Budget-capped idle retention tuning for the three Nanite/buffer upload pools:
+//   - UploadBigBlock (upload staging pools): call-redirected wrapper around CleanUpAllocations
+//     that retains empty pools up to 7200 frames (~90s at 80 FPS) ONLY while total retained
+//     empty pool bytes <= 192 MiB, falling back immediately to stock 20 frames above budget
+//     and never modifying frame_lag == 0 teardown calls.
+//   - DefaultBufPool (VRAM buffer pools):      20 -> 120 frames (~1.5s at 80 FPS), 1-byte CAS.
+//   - FRDGBufferPool (RDG pooled buffers):     30 -> 120 frames (~1.5s at 80 FPS), 1-byte CAS.
+// Texture pools (TexAlloc) and FastAllocator remain at stock retention.
+constexpr std::uint64_t kUploadBudgetBytes = 192ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kUploadExtendedFrames = 7200ULL;
 constexpr std::uint8_t kDefaultBufPoolFrames = 120; // 0x78 (mov edx, imm32 low byte)
 constexpr std::uint8_t kRdgBufPoolFrames = 120;     // 0x78 (cmp ecx, imm8; <= 127 sign-extended)
 
@@ -40,9 +43,14 @@ constexpr std::string_view kPatCleanUpPrologue =
 constexpr std::string_view kPatRdgBufPool =
     "2B 88 9C 00 00 00 41 83 F8 01 74 30 FF C3 48 83 C7 08 3B DA 7C D4";
 
+using FnCleanUp = void (*)(void* self, std::uint64_t frame_lag);
+
 AtomicPatch8 g_patch_upload{};
 AtomicPatch8 g_patch_bufpool{};
 AtomicPatch8 g_patch_rdg{};
+FnCleanUp g_orig_cleanup = nullptr;
+std::atomic<bool> g_enabled{false};
+std::atomic<std::uint64_t> g_budget_trims{0};
 bool g_prepared = false;
 bool g_ready = false;
 
@@ -52,6 +60,58 @@ std::uintptr_t resolve_call_e8(std::uintptr_t call_addr) {
   std::int32_t rel = 0;
   std::memcpy(&rel, p + 1, 4);
   return call_addr + 5 + static_cast<std::intptr_t>(rel);
+}
+
+// Compute retained empty-pool bytes inside FD3D12PoolAllocator under its recursive CS (+0x28).
+// Verified struct offsets on GOG & Steam 1.2.1:
+//   self+0x28 = CRITICAL_SECTION CS
+//   self+0x50 = TArray<FRHIMemoryPool*>::Data
+//   self+0x58 = TArray<FRHIMemoryPool*>::Num (int32)
+//   pool+0x10 = PoolSize (uint64)
+//   pool+0x28 = FreeSpace (uint64); empty iff PoolSize == FreeSpace
+std::uint64_t measure_empty_pool_bytes(void* self) {
+  auto* base = static_cast<std::uint8_t*>(self);
+  auto* cs = reinterpret_cast<CRITICAL_SECTION*>(base + 0x28);
+  EnterCriticalSection(cs);
+  std::uint64_t empty_bytes = 0;
+  void* const* pools = nullptr;
+  std::int32_t num = 0;
+  std::memcpy(&pools, base + 0x50, sizeof(pools));
+  std::memcpy(&num, base + 0x58, sizeof(num));
+  if (pools && num > 0 && num <= 4096) {
+    for (std::int32_t i = 0; i < num; ++i) {
+      const auto* pool = static_cast<const std::uint8_t*>(pools[i]);
+      if (!pool) continue;
+      std::uint64_t pool_size = 0;
+      std::uint64_t free_space = 0;
+      std::memcpy(&pool_size, pool + 0x10, sizeof(pool_size));
+      std::memcpy(&free_space, pool + 0x28, sizeof(free_space));
+      if (pool_size > 0 && pool_size == free_space) {
+        empty_bytes += pool_size;
+      }
+    }
+  }
+  LeaveCriticalSection(cs);
+  return empty_bytes;
+}
+
+void hk_cleanup_upload_bigblock(void* self, std::uint64_t frame_lag) {
+  std::uint64_t effective_lag = frame_lag;
+  if (g_enabled.load(std::memory_order_acquire) && frame_lag > 0 && self) {
+    std::uint64_t empty_bytes = measure_empty_pool_bytes(self);
+    if (empty_bytes <= kUploadBudgetBytes) {
+      effective_lag = kUploadExtendedFrames;
+    } else {
+      std::uint64_t n = g_budget_trims.fetch_add(1, std::memory_order_relaxed) + 1;
+      if (n == 1 || (n & 63) == 0) {
+        log_msg(kTag, "UploadBigBlock empty=%.1f MiB > 192 MiB cap; trimming with stock lag=%llu (count=%llu)",
+                static_cast<double>(empty_bytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(frame_lag),
+                static_cast<unsigned long long>(n));
+      }
+    }
+  }
+  g_orig_cleanup(self, effective_lag);
 }
 
 bool prepare() {
@@ -74,6 +134,17 @@ bool prepare() {
   if (!fn_up || fn_up != fn_buf || !match_bytes(fn_up, kPatCleanUpPrologue)) {
     log_msg(kTag, "CleanUpAllocations target or prologue mismatch (up=%p buf=%p)",
             reinterpret_cast<void*>(fn_up), reinterpret_cast<void*>(fn_buf));
+    return false;
+  }
+
+  // Machine-verify every FD3D12PoolAllocator and FD3D12MemoryPool offset read by hk_cleanup_upload_bigblock
+  if (!match_bytes(fn_up + 0x31, "48 8D 59 28") || // lea rbx, [rcx+0x28] (CS)
+      !match_bytes(fn_up + 0x7B, "44 39 6F 58") || // cmp [rdi+0x58], r13d (Pools.Num)
+      !match_bytes(fn_up + 0x89, "48 8B 4F 50") || // mov rcx, [rdi+0x50] (Pools.Data)
+      !match_bytes(fn_up + 0x96, "48 8B 46 10") || // mov rax, [rsi+0x10] (PoolSize)
+      !match_bytes(fn_up + 0x9A, "48 3B 46 28")) { // cmp rax, [rsi+0x28] (FreeSpace)
+    log_msg(kTag, "CleanUpAllocations struct offset verification failed at %p",
+            reinterpret_cast<void*>(fn_up));
     return false;
   }
 
@@ -100,19 +171,28 @@ bool prepare() {
     return false;
   }
 
-  // Single-byte immediate patches inside aligned 8-byte blocks (no instruction boundaries changed)
-  static_assert(kRdgBufPoolFrames <= 127, "cmp ecx, imm8 sign-extends imm8");
-  constexpr std::uint8_t kUpByte[1] = {kUploadBigBlockFrames};
-  constexpr std::uint8_t kBufByte[1] = {kDefaultBufPoolFrames};
-  constexpr std::uint8_t kRdgByte[1] = {kRdgBufPoolFrames};
-  if (!prepare_inline8(p_up + 8, kUpByte, g_patch_upload) ||
-      !prepare_inline8(p_buf + 9, kBufByte, g_patch_bufpool) ||
-      !prepare_inline8(cmp_site + 2, kRdgByte, g_patch_rdg)) {
-    log_msg(kTag, "inline 8-byte prepare failed");
+  // Emit permanent W^X trampoline stub for UploadBigBlock.CleanUpAllocations
+  g_orig_cleanup = reinterpret_cast<FnCleanUp>(fn_up);
+  std::uint8_t stub[14]{0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+  std::uint64_t hk_addr = reinterpret_cast<std::uintptr_t>(&hk_cleanup_upload_bigblock);
+  std::memcpy(stub + 6, &hk_addr, 8);
+  void* jstub = NearCodeSlab::emit(kTag, p_up + 12, stub);
+  if (!jstub) {
+    log_msg(kTag, "NearCodeSlab::emit failed for UploadBigBlock stub");
     return false;
   }
-  if (g_patch_upload.width != 8 || g_patch_bufpool.width != 8 || g_patch_rdg.width != 8) {
-    log_msg(kTag, "unexpected non-8B CAS width");
+
+  static_assert(kRdgBufPoolFrames <= 127, "cmp ecx, imm8 sign-extends imm8");
+  constexpr std::uint8_t kBufByte[1] = {kDefaultBufPoolFrames};
+  constexpr std::uint8_t kRdgByte[1] = {kRdgBufPoolFrames};
+  if (!prepare_call_redirect(p_up + 13, jstub, g_patch_upload) ||
+      !prepare_inline8(p_buf + 9, kBufByte, g_patch_bufpool) ||
+      !prepare_inline8(cmp_site + 2, kRdgByte, g_patch_rdg)) {
+    log_msg(kTag, "atomic patch prepare failed");
+    return false;
+  }
+  if (g_patch_bufpool.width != 8 || g_patch_rdg.width != 8) {
+    log_msg(kTag, "unexpected non-8B CAS width for immediate patches");
     return false;
   }
 
@@ -123,6 +203,7 @@ bool prepare() {
 int set_d3d12_pool_retention(bool enable) {
   if (!prepare()) return 0;
   if (enable) {
+    g_enabled.store(true, std::memory_order_release);
     PatchTransaction tx;
     if ((!g_patch_upload.installed && !tx.apply(kTag, g_patch_upload)) ||
         (!g_patch_bufpool.installed && !tx.apply(kTag, g_patch_bufpool)) ||
@@ -130,11 +211,13 @@ int set_d3d12_pool_retention(bool enable) {
       tx.rollback(kTag);
       bool any_installed =
           g_patch_upload.installed || g_patch_bufpool.installed || g_patch_rdg.installed;
+      if (!any_installed) g_enabled.store(false, std::memory_order_release);
       return any_installed ? -1 : 0;
     }
     tx.commit();
     return 1;
   }
+  g_enabled.store(false, std::memory_order_release);
   bool ok = true;
   if (g_patch_rdg.installed) ok &= restore_patch8(kTag, g_patch_rdg);
   if (g_patch_bufpool.installed) ok &= restore_patch8(kTag, g_patch_bufpool);
@@ -146,7 +229,7 @@ Patch g_d3d12_pool_retention_patch{
     PatchMeta{
         .key = "D3D12PoolRetention",
         .subsystem = "d3d12",
-        .summary = "Extend D3D12 upload/buffer and RDG buffer pool idle retention (20-30 -> 120-240 frames) via immediate-only CAS",
+        .summary = "Budget-capped (<=192 MiB) idle retention for UploadBigBlock (7200f) and DefaultBufPool/RDG (120f)",
         .section = IniSection::Optional,
         .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
