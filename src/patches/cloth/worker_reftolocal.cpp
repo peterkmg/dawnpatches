@@ -18,6 +18,9 @@ namespace {
 
 constexpr const char* kTag = "ClothWorkerRefToLocal";
 
+constexpr std::string_view kPatTickDispatch =
+    "45 33 C0 0F 28 F1 48 8B F9 E8 ?? ?? ?? ?? 0F 28 CE 48 8B CF E8 ?? ?? ?? ?? "
+    "80 BF 88 01 00 00 00 0F 84";
 constexpr std::string_view kPatFillSimCtx =
     "48 89 5C 24 08 57 48 83 EC 30 48 8B 81 50 01 00 00 48 8B D9 F3 0F 10 99 84 01 00 00 "
     "0F 28 D1 48 8B 91 D8 00 00 00 48 8B 89 E0 00 00 00 48 89 44 24 28 C6 44 24 20 00 "
@@ -52,7 +55,8 @@ struct SharedPtrRaw {
   void* ref;
 };
 
-using FillSimCtxFn = void (*)(void* proxy, float dt);
+using FillWrapFn = void (*)(void* proxy, float dt, std::uint8_t force_flag);
+using InitSimFn = void (*)(void* proxy, float dt);
 using GetCurRtlFn = void (*)(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx, const void* extra_bones);
 using UpdRtlInnerFn = void (*)(TArrayRaw* out_rtl, const TArrayRaw* comp_trans, const TArrayRaw* bone_vis,
                                const TArrayRaw* leader_map, const TArrayRaw* ref_inv, const void* ref_skel,
@@ -69,11 +73,15 @@ constexpr std::int32_t kMaxVisBones = 512;
 
 struct DeferSlot {
   SRWLOCK lock;
+  const void* proxy;
   std::uint8_t* context;
   const void* skinned_asset;
   const void* render_data;
   const TArrayRaw* ref_inv;
   const void* ref_skel;
+  const void* expected_out_data;
+  const void* expected_bone_data;
+  std::int32_t expected_n;
   std::int32_t lod_idx;
   std::atomic<std::int32_t> pending;
   std::int32_t has_vis;
@@ -84,10 +92,11 @@ struct DeferSlot {
 DeferSlot g_slots[kNumSlots]{};
 constexpr TArrayRaw kEmptyVis{nullptr, 0, 0};
 
-AtomicPatch8 g_patch_fill{}, g_patch_adddef{}, g_patch_get_rtl{}, g_patch_tick{};
+AtomicPatch8 g_patch_tick_disp{}, g_patch_adddef{}, g_patch_get_rtl{}, g_patch_tick{};
 std::uintptr_t g_rtl_ret_expected = 0;
 
-FillSimCtxFn g_orig_fill_sim = nullptr;
+FillWrapFn g_orig_fill_wrap = nullptr;
+InitSimFn g_orig_init_sim = nullptr;
 GetCurRtlFn g_orig_get_rtl = nullptr;
 UpdRtlInnerFn g_native_upd_inner = nullptr;
 ProxyTickFn g_orig_tick = nullptr;
@@ -96,11 +105,14 @@ VCallPtrFn g_native_get_skinned_asset = nullptr;
 GetClothLodFn g_native_get_cloth_lod = nullptr;
 RelSharedPtrFn g_native_rel_sp = nullptr;
 
+thread_local const void* tls_active_proxy = nullptr;
 thread_local std::uint8_t* tls_active_ctx = nullptr;
 
-std::atomic<std::int64_t> g_st_deferred{0}, g_st_worker_ran{0}, g_st_fb_asset{0}, g_st_fb_override{0};
+std::atomic<std::int64_t> g_st_deferred{0}, g_st_worker_ran{0}, g_st_cancelled{0}, g_st_aborted{0};
+std::atomic<std::int64_t> g_st_fb_asset{0}, g_st_fb_override{0};
 std::atomic<std::int64_t> g_st_fb_lod{0}, g_st_fb_bnum{0}, g_st_fb_vis{0}, g_st_fb_cap{0}, g_st_fb_slot{0}, g_st_in_flight{0};
 std::atomic<bool> g_enabled{false};
+std::atomic<std::int32_t> g_disp_entered{0};
 std::atomic<std::int32_t> g_rtl_entered{0};
 int g_ready = 0;
 
@@ -143,17 +155,73 @@ bool all_bones_visible(const std::uint8_t* src_comp) {
   return true;
 }
 
-void hook_fill_sim_ctx(void* proxy, float dt) {
-  std::uint8_t* prev = tls_active_ctx;
-  tls_active_ctx = proxy ? *reinterpret_cast<std::uint8_t* const*>(static_cast<const std::uint8_t*>(proxy) + 0xe0) : nullptr;
-  g_orig_fill_sim(proxy, dt);
-  tls_active_ctx = prev;
+void clear_slot_locked(DeferSlot* s) {
+  s->pending.store(0, std::memory_order_release);
+  s->proxy = nullptr;
+  s->context = nullptr;
+  s->skinned_asset = nullptr;
+  s->render_data = nullptr;
+  s->ref_inv = nullptr;
+  s->ref_skel = nullptr;
+  s->expected_out_data = nullptr;
+  s->expected_bone_data = nullptr;
+  s->expected_n = 0;
+  s->lod_idx = -1;
+  s->has_vis = 0;
+}
+
+void cancel_pending(const std::uint8_t* ctx) {
+  if (!ctx) return;
+  unsigned base = slot_idx(ctx);
+  for (unsigned probe = 0; probe < 8; ++probe) {
+    DeferSlot* s = &g_slots[(base + probe) & (kNumSlots - 1)];
+    if (s->pending.load(std::memory_order_acquire) == 0) continue;
+    AcquireSRWLockExclusive(&s->lock);
+    if (s->pending.load(std::memory_order_relaxed) != 0 && s->context == ctx) {
+      clear_slot_locked(s);
+      g_st_in_flight.fetch_sub(1, std::memory_order_release);
+      g_st_cancelled.fetch_add(1, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+  }
+}
+
+void hook_fill_and_init(void* proxy, float dt) {
+  g_disp_entered.fetch_add(1, std::memory_order_acq_rel);
+  const void* prev_proxy = tls_active_proxy;
+  std::uint8_t* prev_ctx = tls_active_ctx;
+  std::uint8_t* ctx =
+      proxy ? *reinterpret_cast<std::uint8_t* const*>(static_cast<const std::uint8_t*>(proxy) + 0xe0) : nullptr;
+  cancel_pending(ctx);
+  tls_active_proxy = proxy;
+  tls_active_ctx = ctx;
+  g_orig_fill_wrap(proxy, dt, 0);
+  tls_active_proxy = prev_proxy;
+  tls_active_ctx = prev_ctx;
+  g_orig_init_sim(proxy, dt);
+  // If InitializeSimulation declined to dispatch a worker task (suspended, dt <= 0, invalid LOD, etc.),
+  // immediately cancel any deferred record for this context so zero stale entries survive a skipped tick.
+  if (proxy) {
+    const auto* p = static_cast<const std::uint8_t*>(proxy);
+    if (p[0x188] == 0) {
+      auto* cur_ctx = *reinterpret_cast<std::uint8_t* const*>(p + 0xe0);
+      cancel_pending(cur_ctx);
+      if (ctx && cur_ctx != ctx) cancel_pending(ctx);
+    }
+  }
+  g_disp_entered.fetch_sub(1, std::memory_order_release);
 }
 
 void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx, const void* extra_bones) {
   g_rtl_entered.fetch_add(1, std::memory_order_acq_rel);
   std::uint8_t* ctx = tls_active_ctx;
-  if (!g_enabled.load(std::memory_order_acquire) || !ctx ||
+  const void* proxy = tls_active_proxy;
+  // Clear any prior pending entry across all probe slots before either native fallback or fresh deferral,
+  // even when FillSimulationContext is called outside Tick_GameThread.
+  if (out_rtl && reinterpret_cast<std::uintptr_t>(out_rtl) >= 0x88) {
+    cancel_pending(reinterpret_cast<const std::uint8_t*>(out_rtl) - 0x88);
+  }
+  if (!g_enabled.load(std::memory_order_acquire) || !ctx || !proxy ||
       reinterpret_cast<std::uint8_t*>(out_rtl) != ctx + 0x88 || !comp || lod_idx < 0) {
     g_rtl_entered.fetch_sub(1, std::memory_order_release);
     g_orig_get_rtl(comp, out_rtl, lod_idx, extra_bones);
@@ -222,16 +290,14 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
     return;
   }
 
+  // Because cancel_pending(ctx) already cleared all 8 probe slots for ctx, the first empty slot is unique.
   unsigned base = slot_idx(ctx);
   DeferSlot* chosen = nullptr;
-  bool was_pending = false;
   for (unsigned probe = 0; probe < 8; ++probe) {
     DeferSlot* s = &g_slots[(base + probe) & (kNumSlots - 1)];
     AcquireSRWLockExclusive(&s->lock);
-    bool sp = s->pending.load(std::memory_order_relaxed) != 0;
-    if (!sp || s->context == ctx) {
+    if (s->pending.load(std::memory_order_relaxed) == 0) {
       chosen = s;
-      was_pending = sp;
       break;
     }
     ReleaseSRWLockExclusive(&s->lock);
@@ -243,11 +309,15 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
     return;
   }
 
+  chosen->proxy = proxy;
   chosen->context = ctx;
   chosen->skinned_asset = asset;
   chosen->render_data = render_data;
   chosen->ref_inv = ref_inv;
   chosen->ref_skel = ref_skel;
+  chosen->expected_out_data = out_rtl->data;
+  chosen->expected_bone_data = bone_trans->data;
+  chosen->expected_n = ref_inv->num;
   chosen->lod_idx = lod_idx;
   chosen->has_vis = need_vis ? 1 : 0;
   if (need_vis) {
@@ -266,7 +336,7 @@ void hook_get_cur_rtl(const void* comp, TArrayRaw* out_rtl, std::int32_t lod_idx
     }
     chosen->vis_arr = {chosen->vis_buf, nb, kMaxVisBones};
   }
-  if (!was_pending) g_st_in_flight.fetch_add(1, std::memory_order_acq_rel);
+  g_st_in_flight.fetch_add(1, std::memory_order_acq_rel);
   chosen->pending.store(1, std::memory_order_release);
   ReleaseSRWLockExclusive(&chosen->lock);
   g_st_deferred.fetch_add(1, std::memory_order_relaxed);
@@ -282,34 +352,54 @@ std::uint8_t hook_proxy_tick(void* proxy) {
         DeferSlot* s = &g_slots[(base + probe) & (kNumSlots - 1)];
         if (s->pending.load(std::memory_order_acquire) != 0) {
           const void *asset = nullptr, *render_data = nullptr, *ref_skel = nullptr;
+          const void *expected_out_data = nullptr, *expected_bone_data = nullptr;
           const TArrayRaw* ref_inv = nullptr;
-          std::int32_t lod_idx = -1;
-          bool run = false, has_vis = false;
+          std::int32_t lod_idx = -1, expected_n = 0;
+          bool run = false, has_vis = false, stale_proxy = false;
           TArrayRaw local_vis{nullptr, 0, 0};
           std::uint8_t local_vis_buf[kMaxVisBones];
           AcquireSRWLockExclusive(&s->lock);
           if (s->pending.load(std::memory_order_relaxed) != 0 && s->context == ctx) {
-            asset = s->skinned_asset;
-            render_data = s->render_data;
-            ref_inv = s->ref_inv;
-            ref_skel = s->ref_skel;
-            lod_idx = s->lod_idx;
-            has_vis = (s->has_vis != 0);
-            if (has_vis && s->vis_arr.num > 0 && s->vis_arr.num <= kMaxVisBones) {
-              std::memcpy(local_vis_buf, s->vis_buf, static_cast<std::size_t>(s->vis_arr.num));
-              local_vis = {local_vis_buf, s->vis_arr.num, kMaxVisBones};
+            if (s->proxy == proxy) {
+              asset = s->skinned_asset;
+              render_data = s->render_data;
+              ref_inv = s->ref_inv;
+              ref_skel = s->ref_skel;
+              expected_out_data = s->expected_out_data;
+              expected_bone_data = s->expected_bone_data;
+              expected_n = s->expected_n;
+              lod_idx = s->lod_idx;
+              has_vis = (s->has_vis != 0);
+              if (has_vis && s->vis_arr.num > 0 && s->vis_arr.num <= kMaxVisBones) {
+                std::memcpy(local_vis_buf, s->vis_buf, static_cast<std::size_t>(s->vis_arr.num));
+                local_vis = {local_vis_buf, s->vis_arr.num, kMaxVisBones};
+              }
+              run = true;
+            } else {
+              stale_proxy = true;
             }
-            s->pending.store(0, std::memory_order_release);
-            s->context = nullptr;
-            run = true;
+            clear_slot_locked(s);
           }
           ReleaseSRWLockExclusive(&s->lock);
+          if (stale_proxy) {
+            g_st_aborted.fetch_add(1, std::memory_order_relaxed);
+            g_st_in_flight.fetch_sub(1, std::memory_order_release);
+            continue;
+          }
           if (run) {
             auto* out_rtl = reinterpret_cast<TArrayRaw*>(ctx + 0x88);
             const auto* bone_trans = reinterpret_cast<const TArrayRaw*>(ctx + 0x78);
-            std::int32_t n = ref_inv->num;
-            out_rtl->num = n;
-            fill_identity_mats(static_cast<float*>(out_rtl->data), n);
+            // Revalidate output buffer, bone buffer, and bone count before writing a single byte.
+            if (!out_rtl->data || out_rtl->data != expected_out_data ||
+                expected_n <= 0 || out_rtl->max < expected_n ||
+                !bone_trans->data || bone_trans->data != expected_bone_data ||
+                bone_trans->num < expected_n || !ref_inv || ref_inv->num != expected_n) {
+              g_st_aborted.fetch_add(1, std::memory_order_relaxed);
+              g_st_in_flight.fetch_sub(1, std::memory_order_release);
+              break;
+            }
+            out_rtl->num = expected_n;
+            fill_identity_mats(static_cast<float*>(out_rtl->data), expected_n);
 
             SharedPtrRaw sp{nullptr, nullptr};
             g_native_get_cloth_lod(asset, &sp);
@@ -336,6 +426,7 @@ bool prepare() {
   if (g_ready) return g_ready > 0;
   g_ready = -1;
 
+  std::uintptr_t f_tick_disp = find_unique(kTag, kPatTickDispatch);
   std::uintptr_t f_fill_sim = find_unique(kTag, kPatFillSimCtx);
   std::uintptr_t f_fill_caller = find_unique(kTag, kPatFillSimCaller);
   std::uintptr_t f_adddef = find_unique(kTag, kPatAddDefSite);
@@ -344,10 +435,15 @@ bool prepare() {
   std::uintptr_t f_upd_rtl = find_unique(kTag, kPatUpdRtl);
   std::uintptr_t f_upd_in = find_unique(kTag, kPatUpdRtlInner);
   std::uintptr_t f_tick = find_unique(kTag, kPatProxyTick);
-  if (!f_fill_sim || !f_fill_caller || !f_adddef || !f_rtl_site || !f_get_rtl || !f_upd_rtl || !f_upd_in || !f_tick) {
+  if (!f_tick_disp || !f_fill_sim || !f_fill_caller || !f_adddef || !f_rtl_site || !f_get_rtl ||
+      !f_upd_rtl || !f_upd_in || !f_tick) {
     return false;
   }
 
+  std::uintptr_t fill_wrap_disp = f_tick_disp + 10;
+  std::uintptr_t init_sim_disp = f_tick_disp + 21;
+  std::uintptr_t fill_wrap_fn = rel32_target(fill_wrap_disp);
+  std::uintptr_t init_sim_fn = rel32_target(init_sim_disp);
   std::uintptr_t fill_call_disp = f_fill_caller + 8;
   std::uintptr_t adddef_call = f_adddef + 23;
   std::uintptr_t orig_adddef_fn = rel32_target(adddef_call + 1);
@@ -358,7 +454,8 @@ bool prepare() {
 
   std::uintptr_t cloth_fill_fn = rel32_target(f_fill_sim + 56);
   std::uintptr_t weak_get_call = f_adddef - 0x45;
-  if (rel32_target(fill_call_disp) != f_fill_sim ||
+  if (f_fill_caller <= fill_wrap_fn || f_fill_caller - fill_wrap_fn > 0x80 ||
+      rel32_target(fill_call_disp) != f_fill_sim ||
       *reinterpret_cast<const std::uint8_t*>(weak_get_call) != 0xe8 ||
       *reinterpret_cast<const std::uint8_t*>(f_get_rtl + 0x24) != 0xe8 ||
       *reinterpret_cast<const std::uint8_t*>(f_upd_rtl + 0xc5) != 0x48 ||
@@ -374,12 +471,30 @@ bool prepare() {
   std::uintptr_t weak_get_va = rel32_target(weak_get_call + 1);
   std::uintptr_t get_asset_va = rel32_target(f_get_rtl + 0x25);
 
-  std::uint8_t* cave = NearCodeSlab::reserve_rw(kTag, f_fill_sim, 0x200);
+  std::uint8_t* cave = NearCodeSlab::reserve_rw(kTag, f_tick_disp, 0x200);
   if (!cave) return false;
 
-  // Redirect the single FillSimulationContext caller (16B atomic on both GOG and Steam)
-  absjump(cave + 0x00, reinterpret_cast<const void*>(&hook_fill_sim_ctx));
-  g_orig_fill_sim = reinterpret_cast<FillSimCtxFn>(f_fill_sim);
+  // Single atomic hook in Tick_GameThread at f_tick_disp+3 (`movaps xmm6,xmm1; mov rdi,rcx; call FillWrap; ...`):
+  // preserves xmm6=dt and rdi=proxy, invokes hook_fill_and_init(proxy, dt), and resumes at `cmp byte ptr [rdi+0x188], 0`.
+  // Site alignment: GOG mod8==0 (8B CAS), Steam mod16==4 (16B CAS).
+  std::uintptr_t tick_disp_site = f_tick_disp + 3;
+  std::uintptr_t tick_disp_ret = f_tick_disp + 25;
+  std::uint8_t* disp_cave = cave + 0x00;
+  std::memcpy(disp_cave, reinterpret_cast<const void*>(tick_disp_site), 6); // movaps xmm6,xmm1; mov rdi,rcx
+  auto fn_disp = reinterpret_cast<std::uintptr_t>(&hook_fill_and_init);
+  disp_cave[6] = 0x48;
+  disp_cave[7] = 0xb8;
+  std::memcpy(disp_cave + 8, &fn_disp, 8);
+  disp_cave[16] = 0xff;
+  disp_cave[17] = 0xd0; // call rax
+  auto disp_cave_end = reinterpret_cast<std::uintptr_t>(disp_cave + 23);
+  if (!fits_rel32(disp_cave_end, tick_disp_ret)) return false;
+  auto disp_back =
+      static_cast<std::int32_t>(static_cast<std::int64_t>(tick_disp_ret) - static_cast<std::int64_t>(disp_cave_end));
+  disp_cave[18] = 0xe9;
+  std::memcpy(disp_cave + 19, &disp_back, 4);
+  g_orig_fill_wrap = reinterpret_cast<FillWrapFn>(fill_wrap_fn);
+  g_orig_init_sim = reinterpret_cast<InitSimFn>(init_sim_fn);
 
   // Patch right AFTER `44 8B 47 04` (`mov r8d, [rdi+4]` at f_rtl_site+93) at f_rtl_site+97
   // (`4D 8B CF 48 8B D6 48 8B CB`, mod8 == 3 -> single 8-byte atomic write on both GOG and Steam),
@@ -428,7 +543,7 @@ bool prepare() {
 
   if (!NearCodeSlab::seal_rx(cave, 0x200)) return false;
 
-  if (!prepare_call_redirect(fill_call_disp, cave + 0x00, g_patch_fill) ||
+  if (!prepare_jmp5(tick_disp_site, disp_cave, g_patch_tick_disp) ||
       !prepare_jmp5(rtl_patch_site, rtl_cave, g_patch_get_rtl) ||
       !prepare_jmp5(f_tick, cave + 0xc0, g_patch_tick) ||
       !prepare_call_redirect(adddef_call + 1, adddef_stub, g_patch_adddef)) {
@@ -445,8 +560,8 @@ bool prepare() {
   g_rtl_ret_expected = rtl_ret;
 
   g_ready = 1;
-  log_msg(kTag, "ready fill_call=%p adddef=%p rtl_site=%p tick=%p",
-          reinterpret_cast<void*>(fill_call_disp - 1), reinterpret_cast<void*>(adddef_call),
+  log_msg(kTag, "ready tick_disp=%p adddef=%p rtl_site=%p tick=%p",
+          reinterpret_cast<void*>(tick_disp_site), reinterpret_cast<void*>(adddef_call),
           reinterpret_cast<void*>(rtl_patch_site), reinterpret_cast<void*>(f_tick));
   return true;
 }
@@ -455,9 +570,11 @@ int set_enabled(bool enable) {
   if (!prepare()) return 0;
   if (enable) {
     PatchTransaction tx;
-    if (!tx.apply(kTag, g_patch_tick) || !tx.apply(kTag, g_patch_adddef)) return 0;
+    if (!tx.apply(kTag, g_patch_tick) || !tx.apply(kTag, g_patch_adddef)) {
+      return 0;
+    }
     g_enabled.store(true, std::memory_order_release);
-    if (!tx.apply(kTag, g_patch_get_rtl) || !tx.apply(kTag, g_patch_fill)) {
+    if (!tx.apply(kTag, g_patch_get_rtl) || !tx.apply(kTag, g_patch_tick_disp)) {
       g_enabled.store(false, std::memory_order_release);
       return 0;
     }
@@ -465,14 +582,16 @@ int set_enabled(bool enable) {
     return 1;
   }
   g_enabled.store(false, std::memory_order_release);
-  restore_patch8(kTag, g_patch_fill);
+  restore_patch8(kTag, g_patch_tick_disp);
   restore_patch8(kTag, g_patch_get_rtl);
   restore_patch8(kTag, g_patch_adddef);
-  for (int i = 0; i < 50 && (g_rtl_entered.load(std::memory_order_acquire) != 0 ||
+  for (int i = 0; i < 50 && (g_disp_entered.load(std::memory_order_acquire) != 0 ||
+                             g_rtl_entered.load(std::memory_order_acquire) != 0 ||
                              g_st_in_flight.load(std::memory_order_acquire) > 0); ++i) {
     Sleep(1);
   }
-  if (g_rtl_entered.load(std::memory_order_acquire) != 0 ||
+  if (g_disp_entered.load(std::memory_order_acquire) != 0 ||
+      g_rtl_entered.load(std::memory_order_acquire) != 0 ||
       g_st_in_flight.load(std::memory_order_acquire) > 0) {
     log_msg(kTag, "deferring tick hook teardown while %lld cloth context(s) remain pending",
             static_cast<long long>(g_st_in_flight.load(std::memory_order_acquire)));
@@ -483,9 +602,11 @@ int set_enabled(bool enable) {
 
 void report_stats(FILE* f) {
   if (g_ready <= 0) return;
-  std::fprintf(f, "[ClothWorkerRefToLocal]\nDeferred=%lld\nWorkerRan=%lld\nInFlight=%lld\n",
+  std::fprintf(f, "[ClothWorkerRefToLocal]\nDeferred=%lld\nWorkerRan=%lld\nCancelled=%lld\nAborted=%lld\nInFlight=%lld\n",
                static_cast<long long>(g_st_deferred.load(std::memory_order_relaxed)),
                static_cast<long long>(g_st_worker_ran.load(std::memory_order_relaxed)),
+               static_cast<long long>(g_st_cancelled.load(std::memory_order_relaxed)),
+               static_cast<long long>(g_st_aborted.load(std::memory_order_relaxed)),
                static_cast<long long>(g_st_in_flight.load(std::memory_order_relaxed)));
 }
 
@@ -498,7 +619,7 @@ Patch g_patch{
         .fidelity = Fidelity::Lossless,
         .platform = PlatformScope::Universal,
         .gpu = GpuScope::Any,
-        .cpu_req = {},
+        .cpu_req = {.cmpxchg16b = true},
         .default_on = true,
     },
     set_enabled,
@@ -506,7 +627,220 @@ Patch g_patch{
     report_stats,
 };
 
+namespace self_test_impl {
+
+struct MockState {
+  int orig_rtl_calls = 0;
+  int upd_inner_calls = 0;
+  int orig_tick_calls = 0;
+  std::uint8_t next_dispatch = 1;
+  const void* comp = nullptr;
+  const void* asset = nullptr;
+  const void* render_data = nullptr;
+  const void* ref_skel = nullptr;
+  const TArrayRaw* ref_inv = nullptr;
+  void* override_ptr = nullptr;
+};
+
+MockState* g_mock = nullptr;
+
+const void* mock_get_skinned_asset(const void*) { return g_mock->asset; }
+const void* mock_get_override(const void*) { return &g_mock->override_ptr; }
+const void* mock_get_render_data(const void*) { return g_mock->render_data; }
+const void* mock_get_ref_skel(const void*) { return g_mock->ref_skel; }
+const void* mock_get_ref_inv(const void*) { return g_mock->ref_inv; }
+void mock_orig_get_rtl(const void*, TArrayRaw*, std::int32_t, const void*) { ++g_mock->orig_rtl_calls; }
+SharedPtrRaw* mock_get_cloth_lod(const void*, SharedPtrRaw* sp) {
+  sp->ptr = nullptr;
+  sp->ref = nullptr;
+  return sp;
+}
+void mock_rel_sp(SharedPtrRaw*) {}
+void mock_upd_inner(TArrayRaw*, const TArrayRaw*, const TArrayRaw*, const TArrayRaw*, const TArrayRaw*, const void*,
+                    const void*, std::int32_t, const void*, void*) {
+  ++g_mock->upd_inner_calls;
+}
+std::uint8_t mock_orig_tick(void*) {
+  ++g_mock->orig_tick_calls;
+  return 1;
+}
+void mock_fill_wrap(void* proxy, float, std::uint8_t) {
+  auto* p = static_cast<std::uint8_t*>(proxy);
+  p[0x188] = 0;
+  auto* ctx = *reinterpret_cast<std::uint8_t**>(p + 0xe0);
+  auto* out_rtl = reinterpret_cast<TArrayRaw*>(ctx + 0x88);
+  hook_get_cur_rtl(g_mock->comp, out_rtl, 0, nullptr);
+}
+void mock_init_sim(void* proxy, float) {
+  static_cast<std::uint8_t*>(proxy)[0x188] = g_mock->next_dispatch;
+}
+
+bool run() {
+  for (auto& s : g_slots) InitializeSRWLock(&s.lock);
+  auto saved_fill = g_orig_fill_wrap;
+  auto saved_init = g_orig_init_sim;
+  auto saved_rtl = g_orig_get_rtl;
+  auto saved_upd = g_native_upd_inner;
+  auto saved_tick = g_orig_tick;
+  auto saved_asset = g_native_get_skinned_asset;
+  auto saved_lod = g_native_get_cloth_lod;
+  auto saved_rel = g_native_rel_sp;
+  bool saved_en = g_enabled.load(std::memory_order_relaxed);
+  auto saved_def = g_st_deferred.load(), saved_run = g_st_worker_ran.load();
+  auto saved_can = g_st_cancelled.load(), saved_abt = g_st_aborted.load();
+  auto saved_inf = g_st_in_flight.load();
+
+  g_orig_fill_wrap = &mock_fill_wrap;
+  g_orig_init_sim = &mock_init_sim;
+  g_orig_get_rtl = &mock_orig_get_rtl;
+  g_native_upd_inner = &mock_upd_inner;
+  g_orig_tick = &mock_orig_tick;
+  g_native_get_skinned_asset = &mock_get_skinned_asset;
+  g_native_get_cloth_lod = &mock_get_cloth_lod;
+  g_native_rel_sp = &mock_rel_sp;
+  g_enabled.store(true, std::memory_order_release);
+  g_st_deferred.store(0);
+  g_st_worker_ran.store(0);
+  g_st_cancelled.store(0);
+  g_st_aborted.store(0);
+  g_st_in_flight.store(0);
+
+  void* comp_vtbl[0xc00 / 8]{};
+  comp_vtbl[0xb80 / 8] = reinterpret_cast<void*>(&mock_get_override);
+  void* asset_vtbl[0x400 / 8]{};
+  asset_vtbl[0x330 / 8] = reinterpret_cast<void*>(&mock_get_ref_skel);
+  asset_vtbl[0x390 / 8] = reinterpret_cast<void*>(&mock_get_ref_inv);
+  asset_vtbl[0x3b0 / 8] = reinterpret_cast<void*>(&mock_get_render_data);
+
+  alignas(64) std::uint8_t comp_mem[0x800]{};
+  *reinterpret_cast<void***>(comp_mem) = comp_vtbl;
+  alignas(64) std::uint8_t asset_mem[64]{};
+  *reinterpret_cast<void***>(asset_mem) = asset_vtbl;
+  alignas(64) std::uint8_t render_data_mem[32]{};
+  *reinterpret_cast<std::int32_t*>(render_data_mem + 8) = 2; // 2 LODs
+  alignas(64) std::uint8_t ref_skel_mem[64]{};
+
+  constexpr std::int32_t kBones = 4;
+  alignas(64) float out_buf[kBones * 16]{};
+  alignas(64) float alt_buf[kBones * 16]{};
+  alignas(64) std::uint8_t bone_buf[kBones * 64]{};
+  alignas(64) std::uint8_t alt_bone_buf[kBones * 64]{};
+  TArrayRaw ref_inv{bone_buf, kBones, kBones};
+
+  MockState mock{};
+  mock.comp = comp_mem;
+  mock.asset = asset_mem;
+  mock.render_data = render_data_mem;
+  mock.ref_skel = ref_skel_mem;
+  mock.ref_inv = &ref_inv;
+  g_mock = &mock;
+
+  alignas(64) std::uint8_t ctx[0x100]{};
+  alignas(64) std::uint8_t proxy_a[0x200]{};
+  alignas(64) std::uint8_t proxy_b[0x200]{};
+  *reinterpret_cast<std::uint8_t**>(proxy_a + 0xe0) = ctx;
+  *reinterpret_cast<std::uint8_t**>(proxy_b + 0xe0) = ctx;
+
+  auto* bone_trans = reinterpret_cast<TArrayRaw*>(ctx + 0x78);
+  auto* out_rtl = reinterpret_cast<TArrayRaw*>(ctx + 0x88);
+  auto reset_ctx = [&]() {
+    *bone_trans = {bone_buf, kBones, kBones};
+    *out_rtl = {out_buf, 0, kBones};
+    for (float& v : out_buf) v = -7.0f;
+    for (float& v : alt_buf) v = -9.0f;
+  };
+
+  bool ok = true;
+
+  // 1. Dispatched tick defers on GT and executes on worker.
+  reset_ctx();
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f);
+  ok &= (g_st_deferred.load() == 1 && g_st_in_flight.load() == 1 && mock.orig_rtl_calls == 0);
+  hook_proxy_tick(proxy_a);
+  ok &= (g_st_worker_ran.load() == 1 && g_st_in_flight.load() == 0 && mock.upd_inner_calls == 1 &&
+         out_rtl->num == kBones && out_buf[0] == 1.0f && out_buf[5] == 1.0f);
+
+  // 2. Skipped tick (proxy[0x188] == 0) cancels immediately on GT.
+  reset_ctx();
+  mock.next_dispatch = 0;
+  hook_fill_and_init(proxy_a, 0.0f);
+  ok &= (g_st_deferred.load() == 2 && g_st_cancelled.load() == 1 && g_st_in_flight.load() == 0);
+  hook_proxy_tick(proxy_a);
+  ok &= (g_st_worker_ran.load() == 1 && mock.upd_inner_calls == 1 && out_buf[0] == -7.0f);
+
+  // 3. External caller outside Tick_GameThread runs native synchronously and clears any pending slot.
+  reset_ctx();
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f);
+  ok &= (g_st_in_flight.load() == 1);
+  hook_get_cur_rtl(comp_mem, out_rtl, 0, nullptr);
+  ok &= (mock.orig_rtl_calls == 1 && g_st_in_flight.load() == 0 && g_st_cancelled.load() == 2);
+
+  // 4. Probe-hole non-duplication & native fallback clears slot at probe > 0 without touching colliding slot.
+  reset_ctx();
+  unsigned base = slot_idx(ctx);
+  DeferSlot* collider = &g_slots[base];
+  collider->proxy = proxy_b;
+  collider->context = ctx + 0x10; // colliding different context at probe 0
+  collider->pending.store(1, std::memory_order_release);
+  g_st_in_flight.fetch_add(1);
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f); // inserts ctx at probe 1
+  ok &= (g_slots[(base + 1) & (kNumSlots - 1)].pending.load() == 1 && g_st_in_flight.load() == 2);
+  out_rtl->max = kBones - 1; // force native fallback on next fill
+  hook_fill_and_init(proxy_a, 0.016f);
+  ok &= (g_slots[(base + 1) & (kNumSlots - 1)].pending.load() == 0 && collider->pending.load() == 1 &&
+         g_st_in_flight.load() == 1);
+  clear_slot_locked(collider);
+  g_st_in_flight.fetch_sub(1);
+
+  // 5. Proxy mismatch (context address reused by another proxy) aborts with zero writes.
+  reset_ctx();
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f);
+  hook_proxy_tick(proxy_b);
+  ok &= (g_st_aborted.load() == 1 && g_st_in_flight.load() == 0 && out_buf[0] == -7.0f);
+
+  // 6. Reallocated output buffer or bone buffer aborts with zero writes.
+  reset_ctx();
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f);
+  out_rtl->data = alt_buf;
+  hook_proxy_tick(proxy_a);
+  ok &= (g_st_aborted.load() == 2 && g_st_in_flight.load() == 0 && alt_buf[0] == -9.0f && out_buf[0] == -7.0f);
+
+  reset_ctx();
+  mock.next_dispatch = 1;
+  hook_fill_and_init(proxy_a, 0.016f);
+  bone_trans->data = alt_bone_buf;
+  hook_proxy_tick(proxy_a);
+  ok &= (g_st_aborted.load() == 3 && g_st_in_flight.load() == 0 && out_buf[0] == -7.0f);
+
+  for (auto& s : g_slots) clear_slot_locked(&s);
+  g_mock = nullptr;
+  g_orig_fill_wrap = saved_fill;
+  g_orig_init_sim = saved_init;
+  g_orig_get_rtl = saved_rtl;
+  g_native_upd_inner = saved_upd;
+  g_orig_tick = saved_tick;
+  g_native_get_skinned_asset = saved_asset;
+  g_native_get_cloth_lod = saved_lod;
+  g_native_rel_sp = saved_rel;
+  g_enabled.store(saved_en, std::memory_order_release);
+  g_st_deferred.store(saved_def);
+  g_st_worker_ran.store(saved_run);
+  g_st_cancelled.store(saved_can);
+  g_st_aborted.store(saved_abt);
+  g_st_in_flight.store(saved_inf);
+  return ok;
+}
+
+} // namespace self_test_impl
+
 } // namespace
+
+bool test_cloth_worker_reftolocal_lifecycle() { return self_test_impl::run(); }
 
 void register_cloth_worker_reftolocal() { register_patch(&g_patch); }
 

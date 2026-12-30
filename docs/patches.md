@@ -169,6 +169,9 @@ skip that step. Empty physics fields also skip a query when there is no data to 
 Preparing the bone matrices needed by cloth can hold up the game thread. The cloth
 worker calculates them as part of its simulation task. It also skips filling
 temporary transforms with identity matrices just before they are overwritten.
+Deferred calculations are cancelled immediately if a simulation tick is skipped,
+and revalidated against the proxy and destination buffers before writing. Requires
+CMPXCHG16B.
 
 #### ClothPointNormalsFast
 

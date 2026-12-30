@@ -22,6 +22,7 @@ namespace ep {
 void register_builtin_patches();
 namespace patches {
 bool test_cloth_point_normals();
+bool test_cloth_worker_reftolocal_lifecycle();
 bool test_fast_memcpy_erms();
 int run_gc_reference_batch_for_test(ue::FGCReferenceBatchContextRaw* ctx,
                                     void (*process_cb)(ue::FGCReferenceBatchContextRaw*));
@@ -799,6 +800,7 @@ int main(int argc, char** argv) {
   if (cpu.avx && cpu.fma) {
     check(ep::patches::test_cloth_point_normals(), "cloth FMA and separate vertex rounding");
   }
+  check(ep::patches::test_cloth_worker_reftolocal_lifecycle(), "cloth worker RefToLocal deferred-slot lifetime");
   check(ep::patches::test_fast_memcpy_erms(), "SSE2, rep movsb and non-temporal copies with overlap");
   test_platform_and_registry();
   test_patch_switches();
