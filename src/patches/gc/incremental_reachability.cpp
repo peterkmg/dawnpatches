@@ -1,3 +1,4 @@
+#include "engine/level_gc.hpp"
 #include "runtime/build_profile.hpp"
 #include "runtime/config.hpp"
 #include "runtime/log.hpp"
@@ -7,6 +8,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
+#include <cstring>
 
 namespace ep::patches {
 
@@ -39,13 +41,142 @@ LONG g_orig_allow = 0;
 float g_orig_limit = 0.0f;
 bool g_prepared = false;
 
+constexpr auto kTag = "GCIncrementalReachability";
+AtomicPatch8 g_retirement{};
+const std::uint8_t* g_elimination = nullptr;
+const ue::ObjectChunks* g_objects = nullptr;
+ue::StreamingEngine** g_engine = nullptr;
+void** g_package_class = nullptr;
+ue::RetiredPackage* (*g_get_package)(void*) = nullptr;
+ue::TArray<void*>* (*g_delegate)() = nullptr;
+void (*g_broadcast)(void*, ue::RetiredPackage*) = nullptr;
+void (*g_trash)(ue::RetiredPackage*) = nullptr;
+
+// The original call is the inlined CleanupReferences' GetPackage. The stock
+// cold path also rejoins here, having already retired names and cleared actors.
+ue::RetiredPackage* retire_packages(void* level, const ue::TSparseArrayRaw* packages) {
+  // This callback runs on the game thread. Count actual FName changes.
+  static unsigned renamed = 0, skipped = 0;
+  if (*g_elimination && *g_allow && packages->data && packages->num_allocated > 0 &&
+      packages->num_allocated <= packages->max_allocated &&
+      packages->alloc_flags.num_bits == packages->num_allocated &&
+      packages->alloc_flags.max_bits >= packages->num_allocated &&
+      (packages->num_allocated <= 128 || packages->alloc_flags.secondary_data)) {
+    const auto* slots = static_cast<const ue::PackageSlot*>(packages->data);
+    const auto* bits = packages->alloc_flags.words();
+    for (int i = 0; i < packages->num_allocated; ++i) {
+      if (!(bits[i / 32] & (1u << (i % 32)))) continue;
+      auto* package = slots[i].package;
+      const auto* item = package ? g_objects->lookup(package->object) : nullptr;
+      if (!item || !*g_package_class || package->object.object_class != *g_package_class) {
+        if (verbose_logging()) log_verbose(kTag, "invalid package slot %d skipped=%u", i, ++skipped);
+        continue;
+      }
+
+      const auto internal = item->flags;
+      const auto old_name = package->object.name;
+      const bool verbose = verbose_logging();
+      LARGE_INTEGER start{}, end{}, frequency{};
+      int bindings = 0;
+      if (ue::can_retire(*package, internal, *g_engine)) {
+        if (verbose) QueryPerformanceCounter(&start);
+        auto* delegate = g_delegate();
+        bindings = delegate->num;
+        g_broadcast(delegate, package);
+        g_trash(package);
+        if (verbose) QueryPerformanceCounter(&end);
+      }
+      if (verbose) {
+        (old_name != package->object.name ? renamed : skipped)++;
+        QueryPerformanceFrequency(&frequency);
+        log_verbose(kTag, "package=%p index=%d name=%llx->%llx rf=%x internal=%x pkg=%x "
+                    "bindings=%d renamed=%u skipped=%u us=%.3f",
+                    static_cast<void*>(package), package->object.index, old_name, package->object.name,
+                    package->object.flags, internal, package->package_flags, bindings, renamed, skipped,
+                    (end.QuadPart - start.QuadPart) * 1e6 / frequency.QuadPart);
+      }
+    }
+  }
+  return g_get_package(level);
+}
+
+// FNV-1a over the full CL 276474 instruction ranges, including every displacement.
+bool matches_code(std::uintptr_t address, std::size_t length, std::uint64_t expected) {
+  if (!in_text(address) || !in_text(address + length - 1)) return false;
+  std::uint64_t hash = 14695981039346656037ull;
+  for (std::size_t i = 0; i < length; ++i)
+    hash = (hash ^ reinterpret_cast<const std::uint8_t*>(address)[i]) * 1099511628211ull;
+  return hash == expected;
+}
+
+bool prepare_retirement() {
+  const auto& image = target_image();
+  const bool gog = image.build == BuildId::Gog_1_2_1;
+  if (!gog && image.build != BuildId::Steam_1_2_1) return false;
+  const auto entry = image.base + (gog ? 0x17066f8 : 0x18162d4);
+  const auto gate = entry + (gog ? 0x11a : 0x152);
+  if (!matches_code(entry, gog ? 0x172 : 0x1aa, gog ? 0xdc12b60bd4be882eull : 0x1570596c350b2375ull) ||
+      !match_bytes(gate - 12, "48 8D 55 90 48 8B C8 E8 ?? ?? ?? ?? 44 38 3D ?? ?? ?? ?? 0F 84 ?? ?? ?? ?? 48 8B CF E8"))
+    return false;
+
+  const auto cold = rel32_target(gate + 9);
+  const auto callback = rel32_target(gate - 0x46);
+  if (!matches_code(cold, 0x101, gog ? 0x5baeff4a11b4a594ull : 0x3e4516ef77853106ull) ||
+      !in_text(callback) || !in_text(callback + 7) || !match_bytes(callback, "48 8B 12 E9")) return false;
+
+  const auto mark = rel32_target(callback + 4);
+  const auto getter = rel32_target(cold + 0xd1);
+  const auto broadcast = rel32_target(cold + 0xdc);
+  const auto trash = rel32_target(cold + 0xe4);
+  const auto call = gate + 0x10;
+  const auto original = rel32_target(call + 1);
+  if (!matches_code(mark, 0xc4, gog ? 0x93ae544606b9bff9ull : 0x5becf89be0d37848ull) ||
+      !matches_code(getter, 0x59, gog ? 0x4c2e2bd03d02993full : 0x5b2c8cc50154ba4bull) ||
+      !matches_code(broadcast, 0x91, gog ? 0xc4c14bf005d7f4d3ull : 0x44f497054f4940edull) ||
+      !matches_code(trash, 0x98, gog ? 0xf7fe25351b9b1e86ull : 0xd02473846ae1d543ull) ||
+      !matches_code(original, 0x35, gog ? 0x1e1c36564f0192fcull : 0xba91fcc7deb8d0d0ull)) return false;
+
+  const auto engine = rel32_target(entry + 0x4b);
+  const auto elimination = rel32_target(gate + 3);
+  const auto objects = rel32_target(mark + 0x9e);
+  const auto static_class = rel32_target(trash + 0x28);
+  if (!in_data(engine) || !in_data(elimination) || !in_data(objects) ||
+      rel32_target(mark + 0x8a) != objects + offsetof(ue::ObjectChunks, count) ||
+      !in_text(static_class) || !in_text(static_class + 0x14) ||
+      !match_bytes(static_class, "48 83 EC 78 48 8B 05 ?? ?? ?? ?? 48 85 C0 74 05 48 83 C4 78 C3") ||
+      !in_data(rel32_target(static_class + 7))) return false;
+
+  g_engine = reinterpret_cast<decltype(g_engine)>(engine);
+  g_elimination = reinterpret_cast<decltype(g_elimination)>(elimination);
+  g_objects = reinterpret_cast<decltype(g_objects)>(objects);
+  g_package_class = reinterpret_cast<void**>(rel32_target(static_class + 7));
+  g_get_package = reinterpret_cast<decltype(g_get_package)>(original);
+  g_delegate = reinterpret_cast<decltype(g_delegate)>(getter);
+  g_broadcast = reinterpret_cast<decltype(g_broadcast)>(broadcast);
+  g_trash = reinterpret_cast<decltype(g_trash)>(trash);
+
+  // RCX is InLevel. Tail-jump with RDX = &Packages, reusing the call's
+  // shadow space and return address. Preserve Steam's straddling low byte.
+  constexpr std::uint8_t stub[] = {0x48, 0x8d, 0x55, 0xb0, 0x48, 0xb8,
+                               0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0};
+  const auto size = (original & 0xff) + sizeof(stub);
+  auto* page = NearCodeSlab::reserve_rw(kTag, call, size);
+  if (!page) return false;
+  auto* cave = page + (original & 0xff);
+  const auto target = &retire_packages;
+  std::memcpy(cave, stub, sizeof(stub));
+  std::memcpy(cave + 6, &target, sizeof(target));
+  return NearCodeSlab::seal_rx(page, size) && prepare_call_redirect(call + 1, cave, g_retirement) &&
+         g_retirement.width == 8;
+}
+
 bool prepare() {
   if (g_prepared) return g_allow != nullptr;
   g_prepared = true;
 
-  std::uintptr_t p1 = find_unique("GCIncrementalReachability", kPatAllow1);
-  std::uintptr_t pl = find_unique("GCIncrementalReachability", kPatLimit);
-  std::uintptr_t cleanup = find_unique("GCIncrementalReachability", kPatCleanup);
+  std::uintptr_t p1 = find_unique(kTag, kPatAllow1);
+  std::uintptr_t pl = find_unique(kTag, kPatLimit);
+  std::uintptr_t cleanup = find_unique(kTag, kPatCleanup);
   if (!p1 || !pl || !cleanup) return false;
 
   const auto callback = rel32_target(cleanup + 0x16);
@@ -58,20 +189,20 @@ bool prepare() {
       !match_bytes(each + 0x3F, "45 8A F0 44 89 4C 24 40") ||
       !match_bytes(each + 0x2E4, "8B 47 08 41 85 C6 75 4C") ||
       !match_bytes(each + 0x31F, "80 3D ?? ?? ?? ?? 00 0F 85")) {
-    log_msg("GCIncrementalReachability", "unexpected world cleanup calls");
+    log_msg(kTag, "unexpected world cleanup calls");
     return false;
   }
 
   std::uintptr_t a1 = rel32_target(p1 + 7);
   std::uintptr_t lim = rel32_target(pl + 7);
   if ((a1 & 3u) != 0 || (lim & 3u) != 0) {
-    log_msg("GCIncrementalReachability", "global alignment check failed");
+    log_msg(kTag, "global alignment check failed");
     return false;
   }
 
   float cur_lim = *reinterpret_cast<const float*>(lim);
   if (!(cur_lim > 0.0f && cur_lim <= 1.0f)) {
-    log_msg("GCIncrementalReachability", "unexpected initial time limit");
+    log_msg(kTag, "unexpected initial time limit");
     return false;
   }
 
@@ -94,7 +225,7 @@ bool prepare() {
     }
   }
   if (!p2) {
-    log_msg("GCIncrementalReachability", "second allow branch not found");
+    log_msg(kTag, "second allow branch not found");
     return false;
   }
 
@@ -113,9 +244,9 @@ bool prepare() {
   // A suspended mark leaves garbage worlds visible to the iterator's read barrier.
   // Add RF_MirroredGarbage to RF_ClassDefaultObject before it can retain them.
   constexpr std::uint8_t kExcludeGarbage[] = {0x40};
-  if (!ok2 || !prepare_inline8(p1 + 11, kRep1, g_patch1) ||
+  if (!ok2 || !prepare_retirement() || !prepare_inline8(p1 + 11, kRep1, g_patch1) ||
       !prepare_inline8(cleanup + 0x33, kExcludeGarbage, g_patch_cleanup)) {
-    log_msg("GCIncrementalReachability", "patch preparation failed");
+    log_msg(kTag, "patch preparation failed");
     return false;
   }
 
@@ -129,12 +260,18 @@ bool prepare() {
 int set_gc_incremental_reachability(bool enable) {
   if (!prepare()) return 0;
   if (enable) {
-    double ms = std::clamp(config_double("GCIncrementalReachability", "TimeLimitMs", 1.5), 0.5, 10.0);
+    // Steam's opcode and low displacement byte lie outside the CAS block.
+    if (!g_retirement.installed && target_image().build == BuildId::Steam_1_2_1 &&
+        !match_bytes(g_retirement.block_addr - 2, "E8 E9")) {
+      log_msg(kTag, "unexpected retirement call");
+      return 0;
+    }
+    double ms = std::clamp(config_double(kTag, "TimeLimitMs", 1.5), 0.5, 10.0);
     PatchTransaction tx;
-    if (!tx.apply("GCIncrementalReachability", g_patch_cleanup)) return 0;
+    if (!tx.apply(kTag, g_patch_cleanup) || !tx.apply(kTag, g_retirement)) return 0;
     *g_limit = static_cast<float>(ms * 0.001);
     InterlockedExchange(g_allow, 1);
-    if (!tx.apply("GCIncrementalReachability", g_patch2) || !tx.apply("GCIncrementalReachability", g_patch1)) {
+    if (!tx.apply(kTag, g_patch2) || !tx.apply(kTag, g_patch1)) {
       InterlockedExchange(g_allow, g_orig_allow);
       *g_limit = g_orig_limit;
       return 0;
@@ -142,17 +279,18 @@ int set_gc_incremental_reachability(bool enable) {
     tx.commit();
     return 1;
   }
-  bool ok1 = restore_patch8("GCIncrementalReachability", g_patch1);
-  bool ok2 = restore_patch8("GCIncrementalReachability", g_patch2);
+  bool ok1 = restore_patch8(kTag, g_patch1);
+  bool ok2 = restore_patch8(kTag, g_patch2);
   InterlockedExchange(g_allow, g_orig_allow);
   *g_limit = g_orig_limit;
   if (!ok1 || !ok2) return 1;
-  return restore_patch8("GCIncrementalReachability", g_patch_cleanup) ? 0 : 1;
+  if (!restore_patch8(kTag, g_retirement)) return 1;
+  return restore_patch8(kTag, g_patch_cleanup) ? 0 : 1;
 }
 
 Patch g_gc_inc_patch{
     PatchMeta{
-        .key = "GCIncrementalReachability",
+        .key = kTag,
         .subsystem = "gc",
         .summary = "Time-slice GC reachability across frames via compiled TObjectPtr GC barriers",
         .section = IniSection::General,

@@ -281,20 +281,23 @@ Marking an object reachable changes two flags in the same word. This combines
 the changes in one atomic compare-and-swap and retries if another worker has
 modified the word.
 
-#### GCIncrementalReachability
-
-Tracing a large graph of live objects can take up a single frame. This enables
-Unreal's incremental traversal with a target budget of 1.5 ms per slice. The
-game's object pointer write barriers track references changed between slices.
-It also excludes garbage-marked worlds from the post-collection `CleanupActors`
-scan so unloaded sublevels are not kept alive while marking is suspended. Other
-stages of garbage collection can still pause the game.
-
 #### GCAssetClusters
 
 Repeatedly tracing references between related objects adds work to each
 collection. Unreal can group eligible cooked assets and static level actors into
 clusters and track references between those groups.
+
+#### GCIncrementalReachability
+
+Unreal traces live objects across frames with a target of 1.5 ms per slice.
+The post-collection `CleanupActors` scan skips garbage worlds. A reference to a
+child can still keep an unloaded world alive while the next load needs its
+package name. Once streaming has marked the package and its contents as garbage,
+this patch uses Unreal's rename delegate and `TrashPackage` to free the name
+for reuse. The collector still owns reclamation. Actor arrays and clusters
+are left intact.
+
+Set `GCIncrementalReachability=off` in `[General]` to disable both changes.
 
 #### WorkerSpinShort
 

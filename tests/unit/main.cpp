@@ -1,5 +1,6 @@
 #include "engine/cloth_chaos_lumen.hpp"
 #include "engine/d3d12_gc_gdf.hpp"
+#include "engine/level_gc.hpp"
 #include "engine/nanite_pixel_shade_allowlist.hpp"
 #include "runtime/config.hpp"
 #include "runtime/dxbc.hpp"
@@ -690,6 +691,43 @@ void test_platform_and_registry() {
   check(n_gen + n_opt + n_plat == 50, "every patch assigned to General/Optional/Platform");
 }
 
+void test_package_retirement() {
+  using namespace ep::ue;
+  RetiredPackage package{};
+  package.object.flags = 0x40080001;
+  package.object.name = 42;
+  package.package_flags = 0x88022200;
+  UObjectHeader world{};
+  StreamingContext context{};
+  context.world = &world;
+  StreamingContext* contexts[] = {&context};
+  StreamingEngine engine{};
+  engine.contexts = {contexts, 1, 1};
+  constexpr unsigned garbage = 0x200002;
+  check(can_retire(package, garbage, &engine), "retired level package");
+  check(!can_retire(package, 2, &engine), "missing internal garbage flag");
+  for (auto bit : {22, 26, 27, 30})
+    check(!can_retire(package, garbage | (1u << bit), &engine), "async or rooted package");
+  package.object.flags = 0x80001;
+  check(!can_retire(package, garbage, &engine), "missing mirrored garbage flag");
+  package.object.flags = 0x40080041;
+  check(!can_retire(package, garbage, &engine), "transient package");
+  package.object.flags = 0x40080001;
+  world.outer = &package.object;
+  check(!can_retire(package, garbage, &engine), "persistent world package");
+  check(!can_retire(package, garbage, nullptr), "missing world contexts");
+
+  ObjectItem item{};
+  ObjectItem* chunks[] = {nullptr, &item};
+  ObjectChunks objects{chunks, nullptr, 65537, 65537, 2, 2};
+  package.object.index = 65536;
+  check(!objects.lookup(package.object), "stale package index");
+  item.object = &package.object;
+  check(objects.lookup(package.object) == &item, "package in second chunk");
+  package.object.index++;
+  check(!objects.lookup(package.object), "out of range package index");
+}
+
 void test_patch_switches() {
   char dir[MAX_PATH]{}, path[MAX_PATH]{};
   DWORD len = GetTempPathA(MAX_PATH, dir);
@@ -704,7 +742,8 @@ void test_patch_switches() {
     return;
   }
   std::fputs("[General]\r\nAllocInfoKeyFix=off ; explicit veto\r\nClothPointNormalsFast=on\r\n"
-             "IoScatterBlockCache=auto\r\n[Optional]\r\nTickBatch=auto\r\nD3D12PoolRetention=ON\r\n"
+             "IoScatterBlockCache=auto\r\nGCIncrementalReachability=off ; explicit veto\r\n"
+             "[Optional]\r\nTickBatch=auto\r\nD3D12PoolRetention=ON\r\n"
              "[Platform]\r\nNanitePersistentCull=on\r\nFastMemcpyERMS=on\r\n", ini);
   std::fclose(ini);
   ep::init_config(path);
@@ -716,6 +755,7 @@ void test_patch_switches() {
   };
   check(!enabled("AllocInfoKeyFix") && enabled("WorkerSpinShort"), "off overrides default on");
   check(!enabled("TickBatch") && !enabled("ListTimestampsOff"), "optional patches require opt-in");
+  check(!enabled("GCIncrementalReachability"), "General can disable incremental reachability");
   for (auto vendor : {ep::GpuVendor::Unknown, ep::GpuVendor::Intel, ep::GpuVendor::Amd, ep::GpuVendor::Nvidia}) {
     machine.gpu_vendor = vendor;
     check(enabled("NanitePersistentCull") == (vendor == ep::GpuVendor::Nvidia), "NVIDIA required even with on");
@@ -738,6 +778,7 @@ void test_patch_switches() {
   machine.cpu.aes = true;
   check(enabled("IoScatterBlockCache"), "legacy value falls back to default on");
   ep::init_config(nullptr);
+  check(enabled("GCIncrementalReachability"), "incremental reachability defaults on");
   DeleteFileA(path);
 }
 
@@ -803,6 +844,7 @@ int main(int argc, char** argv) {
   check(ep::patches::test_cloth_worker_reftolocal_lifecycle(), "cloth worker RefToLocal deferred-slot lifetime");
   check(ep::patches::test_fast_memcpy_erms(), "SSE2, rep movsb and non-temporal copies with overlap");
   test_platform_and_registry();
+  test_package_retirement();
   test_patch_switches();
   if (argc == 2) test_packaged_plugin(argv[1]);
   if (g_fails == 0) {
