@@ -47,6 +47,14 @@ The engine records the first frame that uses each pipeline. It can keep issuing
 locked writes long after that frame. This checks for an unset counter first and
 keeps the atomic update for competing first users. Requires `CMPXCHG16B` to install.
 
+#### OneFramePsoInitCap
+
+Each mesh pass keeps a per-frame table of minimal pipeline states that starts at
+four entries and reallocates to 22 entries as soon as a fifth state is added.
+Translucency passes routinely cross that threshold every frame. Starting at 22
+entries eliminates that relocation while keeping element order, IDs and higher
+growth unchanged.
+
 ### Nanite
 
 #### NaniteCurrentHZBCull

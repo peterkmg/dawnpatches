@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(DawnwalkerEnginePatches VERSION 0.2.2 LANGUAGES CXX)
+project(DawnwalkerEnginePatches VERSION 0.2.5 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -66,6 +66,7 @@ set(EP_PATCH_SOURCES
   src/patches/nanite/upload_two_worker_nt.cpp
   src/patches/d3d12/dfshadow_single_pass.cpp
   src/patches/d3d12/pso_first_stamp.cpp
+  src/patches/d3d12/oneframe_pso_init_cap.cpp
   src/patches/vt/direct_update2d.cpp
   src/patches/vt/residency_simd.cpp
   src/patches/vt/refault_guard.cpp

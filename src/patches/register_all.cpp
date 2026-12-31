@@ -25,6 +25,7 @@ void register_gc_mark_atomic();
   void register_nanite_upload_two_worker_nt();
   void register_dfshadow_single_pass();
   void register_pso_first_stamp();
+  void register_oneframe_pso_init_cap();
   // Wave 3: VirtualTexture + Streaming + Platform/Wine
   void register_vt_direct_update2d();
   void register_vt_residency_simd();
@@ -86,6 +87,7 @@ void register_builtin_patches() {
   register_nanite_upload_two_worker_nt();
   register_dfshadow_single_pass();
   register_pso_first_stamp();
+  register_oneframe_pso_init_cap();
   // Wave 3: VirtualTexture + Streaming + Platform/Wine
   register_vt_direct_update2d();
   register_vt_residency_simd();
