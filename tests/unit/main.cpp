@@ -25,6 +25,7 @@ namespace patches {
 bool test_cloth_point_normals();
 bool test_cloth_worker_reftolocal_lifecycle();
 bool test_fast_memcpy_erms();
+bool test_nanite_current_hzb_cull_snapshot();
 int run_gc_reference_batch_for_test(ue::FGCReferenceBatchContextRaw* ctx,
                                     void (*process_cb)(ue::FGCReferenceBatchContextRaw*));
 void run_nanite_nt_copy_for_test(std::uint8_t* dst, const std::uint8_t* src, std::size_t n);
@@ -843,6 +844,7 @@ int main(int argc, char** argv) {
   }
   check(ep::patches::test_cloth_worker_reftolocal_lifecycle(), "cloth worker RefToLocal deferred-slot lifetime");
   check(ep::patches::test_fast_memcpy_erms(), "SSE2, rep movsb and non-temporal copies with overlap");
+  check(ep::patches::test_nanite_current_hzb_cull_snapshot(), "NaniteCurrentHZBCull snapshot isolation and stock buffer restore");
   test_platform_and_registry();
   test_package_retirement();
   test_patch_switches();

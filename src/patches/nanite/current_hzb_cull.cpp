@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace ep::patches {
 
@@ -58,6 +59,11 @@ using CreateStUbFn = void* (*)(void* gb, void* scene_tex, std::uint32_t feature_
 using BuildHzbFn = void (*)(void* gb, void* scene_depth, void* vis_buf64, const std::int32_t* view_rect,
                             std::uint32_t feature_level, std::uint16_t shader_platform, const std::uint16_t* name,
                             void** out_hzb, std::uint8_t pixel_format, void* async_params);
+using CreateStructBufFn = void* (*)(void* gb, const std::uint16_t* name, std::uint32_t bytes_per_element,
+                                    std::uint32_t num_elements, const void* initial_data,
+                                    std::uint64_t initial_data_size, std::uint8_t initial_data_flags);
+using IsImmModeFn = std::uint8_t (*)();
+using CreateDeferredCtxFn = void* (*)(void* gb, void* gpuscene, void* mgr);
 
 AtomicPatch8 g_patch_bdc{}, g_patch_rpv{}, g_patch_emit{}, g_patch_cdc{}, g_patch_isocc{};
 std::uintptr_t g_ret_render_bdc = 0;
@@ -76,6 +82,11 @@ RenderNaniteFn g_fn_render_nanite = nullptr;
 ResolveDepthFn g_fn_resolve_depth = nullptr;
 CreateStUbFn g_fn_create_st_ub = nullptr;
 BuildHzbFn g_fn_build_hzb = nullptr;
+CreateStructBufFn g_fn_create_structured_buffer = nullptr;
+IsImmModeFn g_fn_is_immediate_mode = nullptr;
+CreateDeferredCtxFn g_fn_create_deferred_context = nullptr;
+const std::uint16_t* g_culling_views_name = nullptr;
+const std::int32_t* g_allow_batched_ptr = nullptr;
 
 int g_ready = 0;
 std::atomic<bool> g_enabled{false};
@@ -92,11 +103,16 @@ std::atomic<std::int64_t> g_st_fallback_precond{0};
 std::atomic<std::int64_t> g_st_fallback_no_hzb{0};
 std::atomic<std::int64_t> g_st_early_flush{0};
 
+constexpr std::size_t kPackedViewSize = 0x380;
+constexpr std::int32_t kMaxSnapshotViews = 16;
+
 struct PendingBdc {
   bool active = false;
   void* mgr = nullptr;
   void* gb = nullptr;
   void* gpuscene = nullptr;
+  std::int32_t snap_num_views = 0;
+  alignas(16) std::uint8_t view0[kPackedViewSize]{};
 };
 
 struct DeferredEmit {
@@ -111,6 +127,7 @@ struct DeferredEmit {
 };
 
 thread_local PendingBdc tls_pending{};
+thread_local std::vector<std::uint8_t> tls_snap_extra{};
 thread_local bool tls_defer_emit = false;
 thread_local DeferredEmit tls_emit{};
 thread_local void* tls_current_hzb = nullptr;
@@ -121,16 +138,67 @@ constexpr std::uint16_t kHzbName[] = {
     'N', 'a', 'n', 'i', 't', 'e', '.', 'C', 'u', 'r', 'r', 'e', 'n', 't', 'H', 'Z', 'B', 0
 };
 
+// Runs only the CreateDeferredContext half of BeginDeferredCulling without touching
+// mgr->CullingViews (+0x50) or mgr->NumRegisteredViews (+0x48), which background shadow
+// tasks (AllocateViews / RegisterView) mutate concurrently after EndInitViews.
+void run_create_deferred_context(void* mgr, void* gb, void* gpuscene) {
+  auto* m = static_cast<std::uint8_t*>(mgr);
+  auto* gs = static_cast<const std::uint8_t*>(gpuscene);
+  if (*(gs + 0x37c) == 0) return;
+  if (*g_allow_batched_ptr == 0) return;
+  if (g_fn_is_immediate_mode() != 0) return;
+  std::int32_t num_instances = (*(gs + 0x300) != 0)
+                                   ? *reinterpret_cast<const std::int32_t*>(gs + 0x238)
+                                   : *reinterpret_cast<const std::int32_t*>(gs + 0x234);
+  if (num_instances == 0) return;
+  if (*reinterpret_cast<const std::int32_t*>(m + 0x08) <= 0) return;
+  void* ctx = g_fn_create_deferred_context(gb, gpuscene, mgr);
+  *reinterpret_cast<void**>(m + 0x38) = ctx;
+}
+
+// Captures a private copy of mgr->CullingViews and uploads the stock buffer at the original
+// BeginDeferredCulling site (before EndInitViews triggers async shadow AllocateViews).
+bool capture_and_flush_views_at_bdc(void* mgr, void* gb) {
+  auto* m = static_cast<std::uint8_t*>(mgr);
+  std::int32_t num_reg = *reinterpret_cast<const std::int32_t*>(m + 0x48);
+  std::int32_t cur_uploaded = *reinterpret_cast<const std::int32_t*>(m + 0x08);
+  const auto* cv_data = *reinterpret_cast<const std::uint8_t* const*>(m + 0x50);
+  std::int32_t cv_num = *reinterpret_cast<const std::int32_t*>(m + 0x58);
+  if (num_reg <= 0 || !cv_data || cv_num < num_reg) return false;
+
+  if (cur_uploaded != num_reg) {
+    void* stock_buf = g_fn_create_structured_buffer(
+        gb, g_culling_views_name, static_cast<std::uint32_t>(kPackedViewSize),
+        static_cast<std::uint32_t>(num_reg), cv_data,
+        static_cast<std::uint64_t>(num_reg) * kPackedViewSize, 0);
+    *reinterpret_cast<void**>(m + 0x00) = stock_buf;
+    *reinterpret_cast<std::int32_t*>(m + 0x08) = num_reg;
+  }
+
+  if (num_reg == 1) {
+    std::memcpy(tls_pending.view0, cv_data, kPackedViewSize);
+    tls_pending.snap_num_views = 1;
+  } else if (num_reg <= kMaxSnapshotViews) {
+    tls_snap_extra.resize(static_cast<std::size_t>(num_reg) * kPackedViewSize);
+    std::memcpy(tls_snap_extra.data(), cv_data, tls_snap_extra.size());
+    tls_pending.snap_num_views = num_reg;
+  } else {
+    tls_pending.snap_num_views = 0;
+  }
+  return true;
+}
+
 void flush_pending_if_any(bool count_early) {
   if (!tls_pending.active) return;
   void* mgr = tls_pending.mgr;
   void* gb = tls_pending.gb;
   void* gs = tls_pending.gpuscene;
   tls_pending.active = false;
+  tls_pending.snap_num_views = 0;
   if (count_early && g_cfg_stats.load(std::memory_order_relaxed)) {
     g_st_early_flush.fetch_add(1, std::memory_order_relaxed);
   }
-  g_orig_bdc(mgr, gb, gs);
+  run_create_deferred_context(mgr, gb, gs);
   g_in_flight.fetch_sub(1, std::memory_order_release);
 }
 
@@ -139,9 +207,17 @@ void hook_bdc(void* mgr, void* gb, void* gpuscene) {
   g_bdc_entered.fetch_add(1, std::memory_order_acq_rel);
   if (ret == g_ret_render_bdc && g_enabled.load(std::memory_order_acquire)) {
     if (tls_pending.active) flush_pending_if_any(true);
-    tls_pending = {true, mgr, gb, gpuscene};
-    g_in_flight.fetch_add(1, std::memory_order_acq_rel);
+    if (capture_and_flush_views_at_bdc(mgr, gb)) {
+      tls_pending.active = true;
+      tls_pending.mgr = mgr;
+      tls_pending.gb = gb;
+      tls_pending.gpuscene = gpuscene;
+      g_in_flight.fetch_add(1, std::memory_order_acq_rel);
+      g_bdc_entered.fetch_sub(1, std::memory_order_release);
+      return;
+    }
     g_bdc_entered.fetch_sub(1, std::memory_order_release);
+    g_orig_bdc(mgr, gb, gpuscene);
     return;
   }
   g_bdc_entered.fetch_sub(1, std::memory_order_release);
@@ -188,6 +264,37 @@ void patch_packed_view_current(std::uint8_t* pv) {
   std::memcpy(pv + 0x350, hr, 16);
 }
 
+void run_deferred_context_with_current_hzb(std::uint8_t* mgr, void* gb, void* gs,
+                                           void* cur_hzb, std::int32_t snap_num) {
+  void* patched_views_buf = nullptr;
+  if (cur_hzb && snap_num >= 1) {
+    std::uint8_t* snap_ptr = (snap_num == 1) ? tls_pending.view0 : tls_snap_extra.data();
+    patch_packed_view_current(snap_ptr);
+    patched_views_buf = g_fn_create_structured_buffer(
+        gb, g_culling_views_name, static_cast<std::uint32_t>(kPackedViewSize),
+        static_cast<std::uint32_t>(snap_num), snap_ptr,
+        static_cast<std::uint64_t>(snap_num) * kPackedViewSize, 0);
+  }
+
+  if (cur_hzb && patched_views_buf) {
+    tls_current_hzb = cur_hzb;
+    tls_hzb_used = false;
+    tls_force_occ = false;
+    void* saved_views_buf = *reinterpret_cast<void**>(mgr + 0x00);
+    *reinterpret_cast<void**>(mgr + 0x00) = patched_views_buf;
+    run_create_deferred_context(mgr, gb, gs);
+    *reinterpret_cast<void**>(mgr + 0x00) = saved_views_buf;
+  } else {
+    if (g_cfg_stats.load(std::memory_order_relaxed)) {
+      g_st_fallback_no_hzb.fetch_add(1, std::memory_order_relaxed);
+    }
+    run_create_deferred_context(mgr, gb, gs);
+  }
+  tls_current_hzb = nullptr;
+  tls_hzb_used = false;
+  tls_force_occ = false;
+}
+
 void hook_rpv(void* lambda_ptr, void* in_views, void* nanite_vis, void* raster_results, void* primary_views) {
   auto ret = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
   auto* lam = static_cast<ue::FRenderPrepassLambda*>(lambda_ptr);
@@ -229,7 +336,9 @@ void hook_rpv(void* lambda_ptr, void* in_views, void* nanite_vis, void* raster_r
   }
 
   void* gs = tls_pending.gpuscene;
+  std::int32_t snap_num = tls_pending.snap_num_views;
   tls_pending.active = false;
+  tls_pending.snap_num_views = 0;
 
   std::uint16_t m_stencil = *reinterpret_cast<const std::uint16_t*>(renderer + 0xd76);
   std::uint8_t b_stencil = *(renderer + 0xd75);
@@ -246,34 +355,20 @@ void hook_rpv(void* lambda_ptr, void* in_views, void* nanite_vis, void* raster_r
   tls_defer_emit = false;
 
   void* cur_hzb = nullptr;
-  if (tls_emit.captured && tls_emit.raster_results && tls_emit.view) {
+  if (tls_emit.captured && tls_emit.raster_results && tls_emit.view && snap_num >= 1) {
     void* vis64 = *reinterpret_cast<void* const*>(static_cast<const std::uint8_t*>(tls_emit.raster_results) + 0x48);
-    std::int32_t num_reg_views = *reinterpret_cast<const std::int32_t*>(mgr + 0x48);
-    auto* cv_data = *reinterpret_cast<std::uint8_t* const*>(mgr + 0x50);
-    std::int32_t cv_num = *reinterpret_cast<const std::int32_t*>(mgr + 0x58);
     std::int32_t prev_hzb_num = *reinterpret_cast<const std::int32_t*>(mgr + 0x30);
-    if (vis64 && num_reg_views >= 1 && cv_data && cv_num >= 1 && prev_hzb_num >= 1) {
+    if (vis64 && prev_hzb_num >= 1) {
       std::int32_t vrect[4]{};
       std::memcpy(vrect, static_cast<const std::uint8_t*>(tls_emit.view) + 0x2740, 16);
       auto feat_lvl = *reinterpret_cast<const std::uint32_t*>(renderer + 0x884);
       auto shad_plt = *reinterpret_cast<const std::uint16_t*>(renderer + 0x888);
       g_fn_build_hzb(gb, scene_depth, vis64, vrect, feat_lvl, shad_plt,
                      kHzbName, &cur_hzb, 0x15, nullptr);
-      if (cur_hzb) patch_packed_view_current(cv_data);
     }
   }
 
-  if (cur_hzb) {
-    tls_current_hzb = cur_hzb;
-    tls_hzb_used = false;
-    tls_force_occ = false;
-  } else if (g_cfg_stats.load(std::memory_order_relaxed)) {
-    g_st_fallback_no_hzb.fetch_add(1, std::memory_order_relaxed);
-  }
-  g_orig_bdc(mgr, gb, gs);
-  tls_current_hzb = nullptr;
-  tls_hzb_used = false;
-  tls_force_occ = false;
+  run_deferred_context_with_current_hzb(mgr, gb, gs, cur_hzb, snap_num);
   g_in_flight.fetch_sub(1, std::memory_order_release);
 
   ue::FArrayViewRaw av{*static_cast<void* const*>(in_views), num_views, 0};
@@ -366,6 +461,30 @@ bool prepare() {
     log_msg(kTag, "call-target cross-check failed");
     return false;
   }
+
+  if (!match_bytes(s_bdc + 0x5f, "48 8d 15 ?? ?? ?? ??") ||
+      !match_bytes(s_bdc + 0x69, "41 b8 80 03 00 00") ||
+      !match_bytes(s_bdc + 0xa1, "e8 ?? ?? ?? ??") ||
+      !match_bytes(s_bdc + 0xb6, "80 bb 7c 03 00 00 00") ||
+      !match_bytes(s_bdc + 0xc4, "83 3d ?? ?? ?? ?? 00") ||
+      !match_bytes(s_bdc + 0xcd, "e8 ?? ?? ?? ??") ||
+      !match_bytes(s_bdc + 0xd6, "38 83 00 03 00 00 74 08 8b 83 38 02 00 00 eb 06 8b 83 34 02 00 00") ||
+      !match_bytes(s_bdc + 0xf0, "8b 47 48 85 c0") ||
+      !match_bytes(s_bdc + 0x100, "e8 ?? ?? ?? ??") ||
+      !match_bytes(s_bdc + 0x105, "48 89 47 38")) {
+    log_msg(kTag, "BeginDeferredCulling layout cross-check failed");
+    return false;
+  }
+  g_culling_views_name = reinterpret_cast<const std::uint16_t*>(rel32_target(s_bdc + 0x62));
+  if (g_culling_views_name[0] != 'I' || g_culling_views_name[1] != 'n' ||
+      g_culling_views_name[2] != 's' || g_culling_views_name[3] != 't') {
+    log_msg(kTag, "CullingViews buffer name cross-check failed");
+    return false;
+  }
+  g_fn_create_structured_buffer = reinterpret_cast<CreateStructBufFn>(rel32_target(s_bdc + 0xa2));
+  g_allow_batched_ptr = reinterpret_cast<const std::int32_t*>(rel32_target(s_bdc + 0xc6) + 1);
+  g_fn_is_immediate_mode = reinterpret_cast<IsImmModeFn>(rel32_target(s_bdc + 0xce));
+  g_fn_create_deferred_context = reinterpret_cast<CreateDeferredCtxFn>(rel32_target(s_bdc + 0x101));
 
   if (!match_bytes(s_rpv + 0x56, "e8 ?? ?? ?? ??") ||
       !match_bytes(s_rpv + 0xab, "e8 ?? ?? ?? ??") ||
@@ -514,5 +633,121 @@ Patch g_patch{
 } // namespace
 
 void register_nanite_current_hzb_cull() { register_patch(&g_patch); }
+
+// Unit-test harness verifying that NaniteCurrentHZBCull snapshots CullingViews at
+// BeginDeferredCulling, never mutates mgr->CullingViews (even after async AllocateViews
+// reallocates and frees the old buffer), and restores CullingIntermediate.CullingViews.
+bool test_nanite_current_hzb_cull_snapshot() {
+  struct StubState {
+    int csb_calls = 0;
+    int cdc_calls = 0;
+    void* last_cdc_views_buf = nullptr;
+    std::int32_t last_cdc_num_views = -1;
+    std::uint8_t upload_bytes[2][kPackedViewSize]{};
+    std::uint32_t upload_num[2]{};
+    std::uint8_t upload_flags[2]{};
+    int token_stock = 0x1111;
+    int token_patched = 0x2222;
+    int token_ctx = 0x3333;
+  };
+  static StubState s_st;
+  s_st = {};
+  static std::int32_t s_allow = 1;
+
+  auto saved_csb = g_fn_create_structured_buffer;
+  auto saved_imm = g_fn_is_immediate_mode;
+  auto saved_cdc = g_fn_create_deferred_context;
+  auto saved_name = g_culling_views_name;
+  auto saved_allow = g_allow_batched_ptr;
+
+  g_culling_views_name = kHzbName;
+  g_allow_batched_ptr = &s_allow;
+  g_fn_is_immediate_mode = +[]() -> std::uint8_t { return 0; };
+  g_fn_create_structured_buffer = +[](void*, const std::uint16_t*, std::uint32_t elem_sz,
+                                      std::uint32_t num_el, const void* data,
+                                      std::uint64_t total_sz, std::uint8_t flags) -> void* {
+    if (elem_sz != kPackedViewSize || total_sz != static_cast<std::uint64_t>(num_el) * kPackedViewSize) {
+      return nullptr;
+    }
+    int idx = s_st.csb_calls++;
+    if (idx < 2) {
+      s_st.upload_num[idx] = num_el;
+      s_st.upload_flags[idx] = flags;
+      if (num_el >= 1 && data) std::memcpy(s_st.upload_bytes[idx], data, kPackedViewSize);
+    }
+    return idx == 0 ? static_cast<void*>(&s_st.token_stock) : static_cast<void*>(&s_st.token_patched);
+  };
+  g_fn_create_deferred_context = +[](void*, void*, void* mgr) -> void* {
+    auto* m = static_cast<const std::uint8_t*>(mgr);
+    ++s_st.cdc_calls;
+    s_st.last_cdc_views_buf = *reinterpret_cast<void* const*>(m + 0x00);
+    s_st.last_cdc_num_views = *reinterpret_cast<const std::int32_t*>(m + 0x08);
+    return &s_st.token_ctx;
+  };
+
+  alignas(16) std::uint8_t mgr[0x80]{};
+  alignas(16) std::uint8_t gpuscene[0x400]{};
+  gpuscene[0x37c] = 1; // bIsEnabled
+  *reinterpret_cast<std::int32_t*>(gpuscene + 0x234) = 42; // NumInstances
+
+  // Simulate initial CullingViews allocation (4 * 0x380 -> 3,632 B Binned2 block)
+  alignas(16) std::uint8_t old_buf[kPackedViewSize]{};
+  for (std::size_t i = 0; i < kPackedViewSize; ++i) old_buf[i] = static_cast<std::uint8_t>((i * 7 + 3) & 0xff);
+  std::int32_t rect[4] = {10, 20, 1930, 1100};
+  std::memcpy(old_buf + 0x280, rect, 16);
+
+  *reinterpret_cast<std::int32_t*>(mgr + 0x48) = 1; // NumRegisteredViews
+  *reinterpret_cast<std::uint8_t**>(mgr + 0x50) = old_buf;
+  *reinterpret_cast<std::int32_t*>(mgr + 0x58) = 1;
+
+  bool ok = capture_and_flush_views_at_bdc(mgr, reinterpret_cast<void*>(0x1000));
+  ok = ok && s_st.csb_calls == 1 && s_st.upload_num[0] == 1 && s_st.upload_flags[0] == 0;
+  ok = ok && (*reinterpret_cast<void**>(mgr + 0x00) == &s_st.token_stock);
+  ok = ok && (*reinterpret_cast<std::int32_t*>(mgr + 0x08) == 1);
+
+  // Simulate async shadow AllocateViews reallocating mgr->CullingViews to new_buf,
+  // incrementing NumRegisteredViews, AND another thread reusing old_buf for OneFrameIdTable!
+  alignas(16) std::uint8_t new_buf[kPackedViewSize]{};
+  std::memcpy(new_buf, old_buf, kPackedViewSize);
+  alignas(16) std::uint8_t reused_sentinel[kPackedViewSize]{};
+  std::memset(reused_sentinel, 0xa5, kPackedViewSize);
+  std::memcpy(old_buf, reused_sentinel, kPackedViewSize);
+  *reinterpret_cast<std::uint8_t**>(mgr + 0x50) = new_buf;
+  *reinterpret_cast<std::int32_t*>(mgr + 0x48) = 7; // shadow workers bumped NumRegisteredViews
+  *reinterpret_cast<std::int32_t*>(mgr + 0x58) = 12;
+
+  int fake_hzb = 1;
+  run_deferred_context_with_current_hzb(mgr, reinterpret_cast<void*>(0x1000), gpuscene, &fake_hzb, 1);
+
+  // 1. Reused old_buf (OneFrameIdTable) MUST be 100% untouched
+  ok = ok && (std::memcmp(old_buf, reused_sentinel, kPackedViewSize) == 0);
+  // 2. Reallocated new_buf (mgr->CullingViews) MUST be 100% untouched (stock PrevViewMatrices preserved)
+  ok = ok && (std::memcmp(new_buf, s_st.upload_bytes[0], kPackedViewSize) == 0);
+  // 3. Patched buffer was uploaded with current-frame matrices and passed to CreateDeferredContext
+  ok = ok && s_st.csb_calls == 2 && s_st.upload_num[1] == 1 && s_st.upload_flags[1] == 0;
+  ok = ok && (std::memcmp(s_st.upload_bytes[1] + 0x180, s_st.upload_bytes[0] + 0x080, 0x100) == 0);
+  std::int32_t expected_hr[4] = {0, 0, 1920, 1080};
+  ok = ok && (std::memcmp(s_st.upload_bytes[1] + 0x350, expected_hr, 16) == 0);
+  ok = ok && s_st.cdc_calls == 1 && s_st.last_cdc_views_buf == &s_st.token_patched && s_st.last_cdc_num_views == 1;
+  // 4. mgr->CullingIntermediate.CullingViews restored to stock_buf and DeferredContext written
+  ok = ok && (*reinterpret_cast<void**>(mgr + 0x00) == &s_st.token_stock);
+  ok = ok && (*reinterpret_cast<void**>(mgr + 0x38) == &s_st.token_ctx);
+
+  // 5. Fallback path (no HZB) uses stock_buf without calling CreateStructuredBuffer or touching mgr+0x50
+  *reinterpret_cast<void**>(mgr + 0x38) = nullptr;
+  run_deferred_context_with_current_hzb(mgr, reinterpret_cast<void*>(0x1000), gpuscene, nullptr, 1);
+  ok = ok && s_st.csb_calls == 2 && s_st.cdc_calls == 2 && s_st.last_cdc_views_buf == &s_st.token_stock;
+  ok = ok && (std::memcmp(old_buf, reused_sentinel, kPackedViewSize) == 0);
+  ok = ok && (std::memcmp(new_buf, s_st.upload_bytes[0], kPackedViewSize) == 0);
+
+  tls_pending = {};
+  tls_snap_extra.clear();
+  g_fn_create_structured_buffer = saved_csb;
+  g_fn_is_immediate_mode = saved_imm;
+  g_fn_create_deferred_context = saved_cdc;
+  g_culling_views_name = saved_name;
+  g_allow_batched_ptr = saved_allow;
+  return ok;
+}
 
 } // namespace ep::patches
